@@ -1,12 +1,13 @@
-// Shared address space of one node (design document, sections 2.5, 3.1 to 3.3).
+// Espacio de direcciones compartido de un nodo (secciones 2.5 y 3.1 a 3.3 del diseño).
 //
-// One memfd is mapped twice:
-//   user view   at base_address, permissions follow the MSI state of each page; the only
-//               view the application ever sees.
-//   system view anywhere the kernel chooses, always read/write; the only view DSM code may
-//               touch to copy page contents.
-// A page that arrives from the network is copied through the system view and only then
-// enabled in the user view with a single mprotect, so no thread can see it half copied.
+// Memoria virtual: un mismo archivo en RAM (memfd) se mapea dos veces, o sea dos rangos de
+// direcciones virtuales que apuntan a las mismas páginas físicas:
+//   vista de usuario  en base_address, con permisos según el estado MSI de cada página; es la
+//                     única que ve la aplicación.
+//   vista de sistema  donde elija el kernel, siempre lectura/escritura; la única que usa el
+//                     código del DSM para copiar contenido.
+// Una página que llega por la red se copia por la vista de sistema y luego se habilita en la
+// de usuario con un solo mprotect, así ningún hilo puede verla copiada a medias.
 #pragma once
 #include <cstdint>
 #include <mutex>
@@ -18,6 +19,8 @@
 
 class Memory {
 public:
+    // Lock striping: 256 mutex repartidos entre todas las páginas. Es un punto medio entre un
+    // solo lock global (mucha contención) y uno por página (demasiada memoria).
     static constexpr uint32_t kLockStripes = 256;
 
     Memory() = default;
@@ -25,15 +28,15 @@ public:
     Memory(const Memory&) = delete;
     Memory& operator=(const Memory&) = delete;
 
-    // Reserves max_nodes * node_memory bytes. Returns DSM_OK; DSM_ECONFIG if base_address is
-    // already mapped (EEXIST); DSM_ENOMEM for any other system failure; DSM_EINVAL if
-    // already initialised.
+    // Reserva max_nodes * node_memory bytes. Devuelve DSM_OK; DSM_ECONFIG si base_address ya está
+    // mapeada (EEXIST); DSM_ENOMEM ante otro fallo del sistema; DSM_EINVAL si ya estaba
+    // inicializada.
     int init(const Config& cfg);
     void shutdown();
     bool ready() const { return fd_ >= 0; }
 
-    // Address arithmetic. contains() and page_of() use no locks, allocation or libc calls, so
-    // they are safe to call from the SIGSEGV handler once init() has returned.
+    // Aritmética de direcciones. contains() y page_of() no usan locks, reservas ni libc, así que se
+    // pueden llamar desde el manejador de SIGSEGV una vez que init() terminó.
     bool contains(const void* addr) const {
         uintptr_t a = reinterpret_cast<uintptr_t>(addr);
         uintptr_t b = reinterpret_cast<uintptr_t>(user_);
@@ -43,7 +46,7 @@ public:
         return static_cast<page_id_t>((reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(user_)) / page_size_);
     }
 
-    // Home of a page is computed, never looked up (section 3.2).
+    // El home de una página se calcula, nunca se busca (sección 3.2).
     node_id_t home_of(page_id_t p) const { return static_cast<node_id_t>(p / pages_per_node_); }
     uint32_t offset_of(page_id_t p) const { return p % pages_per_node_; }
     page_id_t first_page_of(node_id_t n) const { return static_cast<page_id_t>(n) * pages_per_node_; }
@@ -53,27 +56,27 @@ public:
     uint32_t total_pages() const { return total_pages_; }
     bool valid_page(page_id_t p) const { return p < total_pages_; }
 
-    // Raw addresses of a page. Application code only ever gets user_addr().
+    // Direcciones de una página. La aplicación solo recibe user_addr().
     void* user_addr(page_id_t p) const { return user_ + static_cast<size_t>(p) * page_size_; }
     void* sys_addr(page_id_t p) const { return sys_ + static_cast<size_t>(p) * page_size_; }
 
-    // Sets the user-view permissions for an MSI state: I -> none, S -> read, M -> read/write.
-    // Transitional states (IS_P, IM_P, SM_P) are not valid here; they keep the old permissions.
+    // Pone los permisos de la vista de usuario según MSI: I -> ninguno, S -> leer, M -> leer/escribir.
+    // Los permisos los hace cumplir la MMU, por página. Los estados transitorios no van aquí.
     int apply_prot(page_id_t p, page_state_t st);
 
-    // Copies one page into the system view, then enables it with one mprotect.
+    // Copia una página a la vista de sistema y luego la habilita con un mprotect.
     int install_page(page_id_t p, const void* data, page_state_t st);
-    // Copies one page into the system view only, leaving the user view's permissions alone.
-    // What the home does with a page it got back from an owner.
+    // Copia una página solo a la vista de sistema, sin cambiar permisos de usuario.
+    // Es lo que hace el home con una página que le devuelve su dueño.
     int store_page(page_id_t p, const void* data);
-    // Copies one page out of the system view (what the home or owner sends over the network).
+    // Copia una página desde la vista de sistema (lo que el home o el dueño envían por la red).
     int copy_out(page_id_t p, void* dst) const;
 
-    // Local page table (section 3.3). The caller holds page_lock(p) while using the entry.
+    // Tabla de páginas local (sección 3.3). Se usa la entrada con page_lock(p) tomado.
     PageEntry& entry(page_id_t p) { return table_[p]; }
     std::mutex& page_lock(page_id_t p) { return locks_[p % kLockStripes]; }
 
-    // Marks the pages of node n's range as homed here (call once when this node gets its ID).
+    // Marca las páginas del rango del nodo n como propias (una vez, al recibir el ID).
     void activate_home_range(node_id_t n);
 
 private:

@@ -1,10 +1,10 @@
-// dsm.conf loader and validator (design document, section 8).
+// Carga y validación de dsm.conf (sección 8 del diseño).
 #pragma once
 #include <cstdint>
 #include <string>
 #include <vector>
 
-// Defaults are those of table 8.1; a key missing from the file keeps its default.
+// Los valores por defecto son los de la tabla 8.1; una clave ausente conserva el suyo.
 struct Config {
     // [cluster]
     std::string cluster_name = "kadp-dsm";
@@ -30,7 +30,7 @@ struct Config {
     uint32_t max_cached_pages = 0;
     // [log]
     std::string log_dir = "./logs";
-    std::string log_level = "INFO";  // always stored upper-case
+    std::string log_level = "INFO";  // siempre se guarda en mayúsculas
     // [web]
     bool web_enabled = true;
     // [extras]
@@ -39,10 +39,10 @@ struct Config {
     uint32_t pages_per_node() const { return static_cast<uint32_t>(node_memory / page_size); }
 };
 
-// Reads and validates `path`. Returns DSM_OK, or DSM_ECONFIG with `err` set to a message that
-// names the file, the line and the parameter. `out` is only modified on success.
+// Lee y valida `path`. Devuelve DSM_OK, o DSM_ECONFIG y en `err` un mensaje con el archivo, la
+// línea y el parámetro. `out` solo se modifica si todo salió bien.
 int config_load(const std::string& path, Config& out, std::string& err);
 
-// Fingerprint of the parameters that shape the shared memory (page_size, node_memory,
-// max_nodes, base_address). Sent in JOIN; the coordinator rejects a node whose hash differs.
+// Huella de los parámetros que definen la memoria compartida (page_size, node_memory,
+// max_nodes, base_address). Viaja en el JOIN; el coordinador rechaza un nodo con otro hash.
 uint32_t config_hash(const Config& c);

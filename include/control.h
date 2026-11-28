@@ -1,11 +1,12 @@
-// Request/response layer over the control channel (class 0x2_ allocation and names, 0x4_
-// queries, 0x5_ locks and barriers). A caller sends a request to a node and sleeps until the
-// matching reply (same seq, F_IS_REPLY) comes back through the listener, or until the target
-// is declared down. Handlers on the listener thread never call call(): they only answer, or
-// park the request and answer later (design section 4.4: the listener never waits).
+// Capa de petición/respuesta sobre el canal de control (clase 0x2_ reservas y nombres, 0x4_
+// consultas, 0x5_ locks y barreras). El que llama envía y se duerme hasta que el listener
+// recibe la respuesta (mismo seq, con F_IS_REPLY) o el destino se declara caído. Los
+// manejadores del hilo listener nunca usan call(): responden, o guardan la petición y
+// responden después (sección 4.4: el listener nunca espera, porque si se bloqueara nadie
+// podría leer la respuesta que espera: sería un interbloqueo / deadlock).
 //
-// Requests to the node's own control port go through the network too, like the pager does
-// with its own data port: one path for local and remote targets.
+// Las peticiones al propio nodo también van por la red, igual que hace el pager con su puerto
+// de datos: un solo camino para destinos locales y remotos.
 #pragma once
 #include <condition_variable>
 #include <memory>
@@ -26,25 +27,25 @@ public:
 
     ControlPlane(Membership& membership, const Config& cfg) : ms_(membership), cfg_(cfg) {}
 
-    // Connection to a node's control port, opened on first use and reused. nullptr if the
-    // node is unknown, DEAD or LEFT, or if it cannot be reached.
+    // Conexión al puerto de control de un nodo, abierta al primer uso y reutilizada. nullptr si el
+    // nodo es desconocido, está DEAD o LEFT, o no se puede alcanzar.
     std::shared_ptr<Connection> connection_to(node_id_t node);
 
-    // Sends `h` (src/dst/seq are filled in) and waits for the reply. Returns the reply's
-    // status (0 or a DSM_E* code), or DSM_ENODEDOWN if the target is not reachable / dies
-    // while waiting, or DSM_ETIMEOUT. timeout_ms == 0 waits without limit (locks, barriers).
+    // Envía `h` (se completan src/dst/seq) y espera la respuesta. Devuelve el status de la
+    // respuesta (0 o DSM_E*), DSM_ENODEDOWN si el destino no se alcanza o muere mientras tanto,
+    // o DSM_ETIMEOUT. timeout_ms == 0 espera sin límite (locks, barreras).
     int call(node_id_t dst, Header h, const void* payload, size_t len, Reply& out, uint32_t timeout_ms);
     int send(node_id_t dst, Header h, const void* payload, size_t len);
-    // To every node that is not DEAD or LEFT, optionally including this one.
+    // A todos los nodos que no estén DEAD o LEFT, opcionalmente incluido este.
     void broadcast(Header h, const void* payload, size_t len, bool include_self);
 
-    // Listener side: answers a request on the connection it arrived on.
+    // Lado del listener: responde una petición por la conexión por la que llegó.
     void reply(const std::shared_ptr<Connection>& conn, const Header& req, kadp_type type, int status,
                const void* payload = nullptr, size_t len = 0);
 
-    // Called for every message with F_IS_REPLY and for KADP_ERROR. False if no call() waits for it.
+    // Se llama por cada mensaje con F_IS_REPLY y por KADP_ERROR. False si ningún call() lo espera.
     bool on_reply(const Header& h, const uint8_t* payload);
-    // A node went down: its pending calls end with DSM_ENODEDOWN.
+    // Un nodo cayó: sus llamadas pendientes terminan con DSM_ENODEDOWN.
     void fail_pending_for(node_id_t node);
 
     Network& net() { return ms_.ctrl_net(); }
@@ -60,10 +61,12 @@ private:
 
     Membership& ms_;
     const Config& cfg_;
-    std::mutex conn_lock_;  // leaf lock
+    std::mutex conn_lock_;  // lock hoja: no se toma otro lock mientras se tiene este
     std::vector<std::shared_ptr<Connection>> conn_;
-    std::atomic<uint32_t> seq_{1000000};  // apart from membership's seq range, easier to read in logs
+    std::atomic<uint32_t> seq_{1000000};  // rango aparte del de membresía, más fácil de leer en los logs
 
+    // Variable de condición + mutex: el hilo que llama se duerme sin gastar CPU y el listener lo
+    // despierta cuando llega su respuesta (patrón productor/consumidor).
     std::mutex pend_lock_;
     std::condition_variable pend_cv_;
     std::unordered_map<uint32_t, Pending> pending_;

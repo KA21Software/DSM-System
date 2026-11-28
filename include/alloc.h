@@ -1,15 +1,15 @@
-// Distributed page allocator (design section 5.5, API section 9.4). Every node is the home of
-// one range and keeps the free bitmap and the allocation records of that range. A requester
-// asks the homes through the control plane:
-//   1. a contiguous block that fits inside one range (own range first, then the others);
-//   2. otherwise a block that spans ranges: the free tail of one range plus the start of the
-//      next ones. A piece that fails is rolled back, so an allocation is all or nothing.
-// Because pages are contiguous in the shared address space, the returned pointer is valid on
-// every node, and any node may free it.
+// Reservador distribuido de páginas (sección 5.5, API 9.4). Es el "malloc" del espacio
+// compartido. Cada nodo es home de un rango y guarda su mapa de páginas libres y sus registros
+// de reserva. El que pide consulta a los homes por el plano de control:
+//   1. un bloque contiguo que quepa en un solo rango (primero el propio, luego los demás);
+//   2. si no, un bloque que cruce rangos: la cola libre de uno más el inicio de los siguientes.
+//      Si una parte falla se deshace todo: la reserva es de todo o nada (atómica).
+// Como las páginas son contiguas en el espacio compartido, el puntero devuelto vale en todos los
+// nodos y cualquiera puede liberarlo.
 //
-// ALLOC_REQUEST deviates from table 6.3: it also carries the whole allocation's first page,
-// size and name, and has ANY/TAIL modes (header flags) so the requester does not need to know
-// the other homes' bitmaps. FREE_ACK carries the record that was freed.
+// ALLOC_REQUEST se desvía de la tabla 6.3: también lleva la primera página, el tamaño y el
+// nombre de la reserva completa, y tiene modos ANY/TAIL (flags) para que el solicitante no
+// necesite conocer los mapas de otros homes. FREE_ACK devuelve el registro liberado.
 #pragma once
 #include <atomic>
 #include <mutex>
@@ -25,8 +25,8 @@
 
 class Allocator {
 public:
-    // One reservation inside this node's range. `rec` describes the piece (first_page and
-    // n_pages are the piece's), `alloc_start` is the first page of the whole allocation.
+    // Una porción reservada dentro del rango de este nodo. `rec` describe la porción (first_page y
+    // n_pages son los suyos); `alloc_start` es la primera página de la reserva completa.
     struct Piece {
         AllocRecord rec;
         uint32_t alloc_start;
@@ -37,18 +37,18 @@ public:
 
     void init(node_id_t my_id);
 
-    // Requester side. Returns the first page, or a negative DSM_E* code.
-    // alloc_id_out (optional) receives the id the pieces were recorded under.
+    // Lado solicitante. Devuelve la primera página o un código DSM_E* negativo.
+    // alloc_id_out (opcional) recibe el id con que se anotaron las porciones.
     int64_t allocate(size_t size, const std::string& name, uint32_t* alloc_id_out = nullptr);
-    // Frees the allocation that starts at first_page. alloc_id_out receives its id (names are
-    // removed by the caller, which knows the names table).
+    // Libera la reserva que empieza en first_page. alloc_id_out recibe su id (los nombres los borra
+    // el que llama, que conoce la tabla de nombres).
     int release(page_id_t first_page, uint32_t& alloc_id_out);
 
-    // Home side: ALLOC_REQUEST and FREE, on the control listener. Never waits for the network.
+    // Lado home: ALLOC_REQUEST y FREE, en el listener de control. Nunca espera a la red.
     void on_message(const std::shared_ptr<Connection>& conn, const Header& h, const uint8_t* payload);
 
     uint32_t free_pages();
-    std::vector<Piece> pieces();  // copy, for the console
+    std::vector<Piece> pieces();  // copia, para la consola
     bool piece_of(page_id_t page, Piece& out);
 
 private:
@@ -58,7 +58,7 @@ private:
         uint64_t size = 0;
         char name[24] = {};
     };
-    struct FreeJob;  // a FREE waiting for the directory to clean its pages
+    struct FreeJob;  // un FREE esperando que el directorio limpie sus páginas
 
     void on_alloc_request(const std::shared_ptr<Connection>& conn, const Header& h, const uint8_t* payload);
     void on_free(const std::shared_ptr<Connection>& conn, const Header& h, const uint8_t* payload);
@@ -74,9 +74,9 @@ private:
     Membership& ms_;
     const Config& cfg_;
     node_id_t my_id_ = NODE_NONE;
-    std::atomic<uint32_t> next_id_{1};
+    std::atomic<uint32_t> next_id_{1};  // atómico: ids únicos aunque varios hilos reserven a la vez
 
-    std::mutex lock_;  // alloc_lock of the design's lock order
-    std::vector<uint8_t> used_;
+    std::mutex lock_;  // alloc_lock en el orden de locks del diseño
+    std::vector<uint8_t> used_;  // mapa de ocupación: una entrada por página del rango propio
     std::vector<Piece> pieces_;
 };

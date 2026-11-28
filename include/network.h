@@ -1,8 +1,8 @@
-// TCP transport for KADP (design document, section 6.1). A Network instance owns one
-// listening port and every connection that uses it. Callers (membership, pager, directory)
-// register a handler per message class and get a Connection to answer on, or to speak first
-// with connect_to(). This module knows nothing about node_id: mapping a node to its
-// Connection is the caller's job, because that mapping only exists once JOIN has happened.
+// Transporte TCP de KADP (sección 6.1). Cada instancia de Network tiene un puerto de escucha y
+// todas las conexiones que lo usan. Quien la usa (membresía, pager, directorio) registra un
+// manejador por clase de mensaje y recibe una Connection para responder, o habla primero con
+// connect_to(). Este módulo no sabe de node_id: asociar nodo y conexión es tarea del que llama,
+// porque esa asociación solo existe después del JOIN.
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -15,13 +15,13 @@
 
 #include "protocol.h"
 
-// Loop over short reads/writes, which TCP may deliver in pieces even for small messages.
-// Both return false on error or on a peer that closed before the transfer completed.
+// TCP es un flujo de bytes: un read/write puede transferir solo una parte, así que se repite.
+// Ambas devuelven false si hay error o el otro lado cierra antes de terminar.
 bool send_all(int fd, const void* data, size_t len);
 bool recv_all(int fd, void* data, size_t len);
 
-// One persistent socket to a peer. send_lock serialises a whole message (header + payload)
-// so two threads writing to the same peer never interleave their bytes (section 4.1, send_lock).
+// Un socket persistente hacia otro nodo. send_lock es un mutex que serializa el mensaje completo
+// (cabecera + datos) para que dos hilos no intercalen sus bytes (sección 4.1).
 struct Connection {
     int fd;
     std::mutex send_lock;
@@ -34,15 +34,15 @@ struct Connection {
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
 
-    // Idempotent: safe to call from a send() failure, from the listener thread and from the
-    // destructor without risking a double close() on the same fd.
+    // Idempotente: se puede llamar desde un fallo de send(), desde el hilo listener y desde el
+    // destructor sin hacer close() dos veces sobre el mismo descriptor de archivo.
     void close_now();
 };
 
 class Network {
 public:
-    // Invoked on the listener thread for every message whose msg_class() matches `cls`.
-    // `conn` is the connection the message arrived on; sending on it reuses that same socket.
+    // Se invoca en el hilo listener para cada mensaje cuya msg_class() sea `cls`.
+    // `conn` es la conexión por la que llegó; enviar por ella reutiliza el mismo socket.
     using Handler = std::function<void(const std::shared_ptr<Connection>& conn, const Header& h,
                                         const uint8_t* payload)>;
 
@@ -51,42 +51,43 @@ public:
     Network(const Network&) = delete;
     Network& operator=(const Network&) = delete;
 
-    // Binds and listens. port = 0 lets the OS pick one (used by tests); listening_port()
-    // then returns the real value. Must be called before start() if this node is to accept.
+    // bind + listen. port = 0 deja que el SO elija uno (lo usan las pruebas); listening_port()
+    // devuelve el real. Debe llamarse antes de start() si el nodo va a aceptar conexiones.
     int listen(uint16_t port);
     uint16_t listening_port() const { return bound_port_; }
 
-    // Dials out to ip:port (dotted IPv4 or a hostname that resolves to one). Blocks at most
-    // timeout_ms. Returns nullptr on failure; the connection is already tracked on success.
+    // Conecta a ip:port (IPv4 o un nombre que resuelva a una). Bloquea como máximo timeout_ms.
+    // Devuelve nullptr si falla; si tiene éxito la conexión ya queda registrada.
     std::shared_ptr<Connection> connect_to(const std::string& ip, uint16_t port, uint32_t timeout_ms);
 
-    // Registers (or replaces) the handler for a message class (type >> 4, so 0x0 to 0xF).
+    // Registra (o reemplaza) el manejador de una clase de mensaje (type >> 4, de 0x0 a 0xF).
     void set_handler(uint8_t cls, Handler handler);
 
-    // Builds the frame and sends it under conn->send_lock. DSM_ENET closes the connection
-    // (the listener thread stops polling it on its next iteration); DSM_EINVAL on a bad
-    // payload (see frame_build). Safe to call from inside a Handler.
+    // Arma la trama y la envía bajo conn->send_lock. DSM_ENET cierra la conexión (el listener deja de
+    // vigilarla en la siguiente vuelta); DSM_EINVAL si los datos son inválidos (ver frame_build).
+    // Se puede llamar desde dentro de un Handler.
     int send(const std::shared_ptr<Connection>& conn, Header h, const void* payload, size_t len);
 
-    // Starts the listener thread: accepts new peers and services every open connection
-    // through one poll() loop. DSM_EINVAL if already started.
+    // Arranca el hilo listener: acepta nodos y atiende todas las conexiones abiertas con un solo
+    // ciclo poll() (multiplexación de E/S: un hilo en vez de uno por socket).
+    // DSM_EINVAL si ya estaba arrancado.
     int start();
     void stop();
 
-    // Frame bytes (header included) that crossed this instance's sockets, for dsm_stats_t.
+    // Bytes de tramas (con cabecera) que pasaron por estos sockets, para dsm_stats_t.
     uint64_t bytes_sent() const { return bytes_sent_.load(); }
     uint64_t bytes_received() const { return bytes_received_.load(); }
 
 private:
     void run();
     void accept_one();
-    bool service(const std::shared_ptr<Connection>& conn);  // false => drop the connection
+    bool service(const std::shared_ptr<Connection>& conn);  // false => descartar la conexión
 
     int listen_fd_ = -1;
     uint16_t bound_port_ = 0;
     std::thread thread_;
     std::atomic<bool> running_{false};
-    std::atomic<uint64_t> bytes_sent_{0}, bytes_received_{0};
+    std::atomic<uint64_t> bytes_sent_{0}, bytes_received_{0};  // atómicos: varios hilos suman sin necesitar un mutex
 
     std::mutex conns_lock_;
     std::vector<std::shared_ptr<Connection>> conns_;

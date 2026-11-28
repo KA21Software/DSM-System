@@ -1,12 +1,12 @@
-// Distributed locks and barriers (design sections 6.6 and 9.5). The coordinator keeps the
-// state in memory: for each lock the holder and a FIFO of waiting nodes, for each barrier the
-// nodes that have arrived. A waiting caller sleeps in ControlPlane::call(); the coordinator's
-// listener answers later (LOCK_GRANT / BARRIER_RELEASE) from whichever handler frees it, and
-// never waits itself.
+// Locks y barreras distribuidos (secciones 6.6 y 9.5). El coordinador guarda el estado en
+// memoria: para cada lock el dueño y una cola FIFO de nodos esperando; para cada barrera los
+// nodos que ya llegaron. Quien espera duerme en ControlPlane::call(); el listener del
+// coordinador contesta después (LOCK_GRANT / BARRIER_RELEASE) desde el manejador que lo libere,
+// y él nunca espera. Es la misma idea de un mutex o una barrera de SO, hecha con mensajes.
 //
-// If a node dies, the coordinator frees its locks (the next waiter gets them) and fails every
-// barrier in progress with DSM_ENODEDOWN, because a barrier that counted that node can no
-// longer complete. If the coordinator dies, its tables are lost (design section 12.2).
+// Si un nodo muere, el coordinador libera sus locks (pasan al siguiente en la cola) y hace
+// fallar toda barrera en curso con DSM_ENODEDOWN, porque ya no podría completarse. Si muere el
+// coordinador, sus tablas se pierden (sección 12.2).
 #pragma once
 #include <condition_variable>
 #include <deque>
@@ -25,9 +25,9 @@ public:
     int unlock(uint32_t lock_id);
     int barrier(uint32_t barrier_id, uint16_t n_participants);
 
-    // Coordinator side, on the control listener: LOCK_ACQUIRE, LOCK_RELEASE, BARRIER_ENTER.
+    // Lado coordinador, en el listener de control: LOCK_ACQUIRE, LOCK_RELEASE, BARRIER_ENTER.
     void on_message(const std::shared_ptr<Connection>& conn, const Header& h, const uint8_t* payload);
-    // A node left or died.
+    // Un nodo salió o murió.
     void on_node_down(node_id_t node);
 
 private:
@@ -37,11 +37,11 @@ private:
         Header req;
     };
     struct LockState {
-        int holder = -1;
-        std::deque<Waiter> queue;
+        int holder = -1;  // nodo que tiene el lock, -1 = libre
+        std::deque<Waiter> queue;  // FIFO: se atiende en orden de llegada (sin inanición)
     };
     struct BarrierState {
-        uint16_t n = 0;
+        uint16_t n = 0;  // participantes que debe tener la barrera
         std::vector<Waiter> arrived;
     };
 
@@ -52,13 +52,13 @@ private:
     Membership& ms_;
     const Config& cfg_;
 
-    // Client side: threads of one node take a lock one at a time, because the coordinator
-    // knows nodes, not threads.
+    // Lado cliente: los hilos de un mismo nodo toman un lock de a uno, porque el coordinador
+    // conoce nodos, no hilos. Mutex + variable de condición hacen esa espera local.
     std::mutex local_lock_;
     std::condition_variable local_cv_;
     std::map<uint32_t, bool> local_held_;
 
-    std::mutex lock_;  // coordinator tables
+    std::mutex lock_;  // protege las tablas del coordinador
     std::map<uint32_t, LockState> locks_;
     std::map<uint32_t, BarrierState> barriers_;
 };

@@ -1,12 +1,13 @@
-// Per-node logger. Thread-safe (one mutex). NOT async-signal-safe: never call it from the
-// SIGSEGV handler (it takes a mutex and uses stdio).
+// Registro (log) por nodo. Seguro entre hilos (un mutex evita que se mezclen las líneas).
+// NO es async-signal-safe: nunca llamarlo desde el manejador de SIGSEGV, porque usa mutex y
+// stdio; si la señal interrumpe a un hilo que ya tiene ese mutex habría un interbloqueo.
 #pragma once
 #include <string>
 
 enum LogLevel { LOG_LVL_ERROR = 0, LOG_LVL_WARN = 1, LOG_LVL_INFO = 2, LOG_LVL_DEBUG = 3 };
 
-// Opens <dir>/node-<tag>.log (creating dir). `level` is ERROR, WARN, INFO or DEBUG.
-// Returns false if the level is unknown or the file cannot be opened.
+// Abre <dir>/node-<tag>.log (crea dir). `level` es ERROR, WARN, INFO o DEBUG.
+// Devuelve false si el nivel no existe o no se puede abrir el archivo.
 bool log_init(const std::string& dir, const std::string& level, const std::string& tag);
 void log_close();
 bool log_enabled(LogLevel lvl);

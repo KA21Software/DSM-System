@@ -1,16 +1,17 @@
-// Home-side MSI directory (design document, sections 3.4 to 3.6). Every node is the home of
-// one contiguous range of pages and keeps one DirEntry per page of that range. A page goes
-// through at most one transition at a time (`busy`); requests that arrive meanwhile wait in a
-// per-page FIFO queue.
+// Directorio MSI del lado home (secciones 3.4 a 3.6). Cada nodo es home de un rango contiguo
+// de páginas y guarda una DirEntry por cada una. Una página pasa por una sola transición a la
+// vez (`busy`); las peticiones que llegan mientras tanto esperan en una cola FIFO por página,
+// lo que serializa las escrituras y evita inanición.
 //
-// The home talks to a node over the very connection that node used to send its PAGE_REQUEST,
-// never over one it dials itself. A single TCP stream is FIFO, so a PAGE_DATA and a later
-// INVALIDATE for the same page can never overtake each other on their way to that node.
+// El home habla con un nodo por la misma conexión que ese nodo usó para su PAGE_REQUEST, nunca
+// por una que abra él. Un flujo TCP es FIFO, así que un PAGE_DATA y un INVALIDATE posterior de
+// la misma página no pueden adelantarse entre sí.
 //
-// Deviations from the design (see PLAN.md): the per-page queue is a std::deque instead of the
-// QueuedReq pool of Annex A. E3 additions: a page must be allocated to be served
-// (DSM_ENOTALLOC), freeing a page is one more transition in the same queue, a transition that
-// waits too long for a node is abandoned with DSM_ETIMEOUT, and a dead node is removed from
+// Desviaciones del diseño (ver PLAN.md): la cola por página es un std::deque en vez del pool de
+// QueuedReq del anexo A. Agregado en E3: solo se sirve una página reservada (DSM_ENOTALLOC),
+// liberar una página es una transición más en la misma cola, una transición que espera
+// demasiado a un nodo se abandona con DSM_ETIMEOUT, y un nodo muerto se quita de todos los
+// copyset (sus páginas en M quedan LOST).
 // every copyset (its M pages become LOST).
 #pragma once
 #include <deque>
@@ -30,40 +31,40 @@ public:
     Directory(const Directory&) = delete;
     Directory& operator=(const Directory&) = delete;
 
-    // Allocates the entries of this node's own range. Call once, when the node ID is known.
+    // Reserva las entradas del rango propio. Una vez, cuando se conoce el ID del nodo.
     void init(node_id_t my_id);
 
-    // PAGE_REQUEST, FETCH_REPLY and INVALIDATE_ACK. Everything else in class 1 belongs to
-    // the Pager; dsm.cpp registers one class-1 handler that dispatches between the two.
+    // PAGE_REQUEST, FETCH_REPLY e INVALIDATE_ACK. El resto de la clase 1 es del Pager;
+    // dsm.cpp registra un solo manejador de clase 1 que reparte entre los dos.
     void on_message(const std::shared_ptr<Connection>& conn, const Header& h, const uint8_t* payload);
 
-    // For the console queries (E3) and tests: copy of one entry of this node's range.
+    // Para la consola (E3) y las pruebas: copia de una entrada del rango propio.
     bool entry_copy(page_id_t page, DirEntry& out);
 
-    // The allocator tells the directory which pages of this range are in use. Requests for a
-    // page that is not allocated are answered with DSM_ENOTALLOC.
+    // El allocator le dice al directorio qué páginas del rango están en uso. Pedir una página no
+    // reservada se contesta con DSM_ENOTALLOC.
     void set_allocated(page_id_t first, uint32_t n_pages, bool allocated);
-    // Frees one page: invalidates every copy, zeroes the home's bytes and resets the entry.
-    // Queued behind whatever transition is running. `done` runs once the page is clean, with
-    // the page lock held, so it must only touch atomics and send messages.
+    // Libera una página: invalida todas las copias, pone en cero los bytes del home y reinicia la
+    // entrada. Se encola detrás de la transición en curso. `done` corre cuando la página quedó
+    // limpia, con su lock tomado: solo debe tocar atómicos y enviar mensajes.
     void free_page(page_id_t page, std::function<void()> done);
 
-    // A node left or died: forget its copies, finish transitions that waited for it, mark the
-    // pages only it held as LOST.
+    // Un nodo salió o murió: olvidar sus copias, terminar las transiciones que lo esperaban y marcar
+    // LOST las páginas que solo tenía él.
     void on_node_down(node_id_t node);
-    // Gives up transitions that have waited longer than `timeout_ms` for a node.
+    // Abandona transiciones que llevan más de `timeout_ms` esperando a un nodo.
     void sweep(uint32_t timeout_ms);
-    // For the console: the entry plus the flags that live next to it.
+    // Para la consola: la entrada más las banderas guardadas junto a ella.
     bool entry_info(page_id_t page, DirEntry& out, bool& allocated, bool& lost);
 
 private:
-    enum Phase : uint8_t { P_IDLE = 0, P_WAIT_INV = 1, P_WAIT_FETCH = 2 };
+    enum Phase : uint8_t { P_IDLE = 0, P_WAIT_INV = 1, P_WAIT_FETCH = 2 };  // en reposo, esperando acks de invalidación, o esperando la página del dueño
     struct Req {
         node_id_t requester;
         access_t access;
         uint32_t seq;
         std::shared_ptr<Connection> conn;
-        std::function<void()> on_free;  // set only for the internal "free this page" request
+        std::function<void()> on_free;  // solo para la petición interna "liberar esta página"
     };
     struct Slot {
         DirEntry e{};
@@ -76,6 +77,7 @@ private:
         std::deque<Req> queue;
     };
 
+    // Lock striping otra vez: varios mutex repartidos para que páginas distintas avancen en paralelo.
     static constexpr uint32_t kStripes = 256;
     std::mutex& dir_lock(page_id_t p) { return locks_[p % kStripes]; }
     Slot* slot_of(page_id_t p);
@@ -84,7 +86,7 @@ private:
     void on_invalidate_ack(const Header& h);
     void on_fetch_reply(const Header& h, const uint8_t* payload);
 
-    // The helpers below run with dir_lock(page) held.
+    // Las funciones siguientes corren con dir_lock(page) tomado.
     void begin(page_id_t page, Slot& s);
     void finish(page_id_t page, Slot& s);
     void grant_write(page_id_t page, Slot& s, const uint8_t* data);
@@ -102,7 +104,7 @@ private:
     std::vector<Slot> slots_;
     std::mutex locks_[kStripes];
 
-    std::mutex conns_lock_;  // leaf lock: never held while taking another one
+    std::mutex conns_lock_;  // lock hoja: nunca se toma otro lock mientras se tiene este
     std::vector<std::shared_ptr<Connection>> node_conn_;
-    std::vector<bool> down_;  // guarded by conns_lock_
+    std::vector<bool> down_;  // protegido por conns_lock_
 };

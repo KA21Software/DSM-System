@@ -1,5 +1,6 @@
-// Process-wide counters behind dsm_stats_t (design section 9.2). One node per process, so a
-// single instance is enough; every field is a relaxed atomic bumped from any thread.
+// Contadores globales del proceso para dsm_stats_t (sección 9.2). Hay un nodo por proceso, así
+// que basta una instancia. Cada campo es un atómico que cualquier hilo incrementa; "relaxed"
+// porque solo importa que no se pierdan sumas, no el orden respecto a otras operaciones.
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -15,6 +16,7 @@ struct Counters {
         add(fault_us_total, us);
         add(fault_count);
         uint64_t m = fault_us_max.load(std::memory_order_relaxed);
+        // Máximo sin lock: si otro hilo cambió el valor, compare_exchange falla, relee y reintenta.
         while (us > m && !fault_us_max.compare_exchange_weak(m, us, std::memory_order_relaxed)) {}
     }
 };

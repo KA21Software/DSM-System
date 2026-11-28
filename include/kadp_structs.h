@@ -1,5 +1,5 @@
-// Internal structures (design document, Annex A). Sizes are part of the design:
-// the static_asserts below fail the build if padding ever changes them.
+// Estructuras internas (anexo A del diseño). Los tamaños son parte del diseño:
+// los static_assert del final hacen fallar la compilación si el relleno (padding) los cambia.
 #pragma once
 #include <semaphore.h>
 
@@ -7,33 +7,36 @@
 
 #include "kadp_types.h"
 
-struct PageEntry {  // 16 B, local page table
-    uint8_t state;   // page_state_t
-    uint8_t flags;   // ALLOCATED | HOME | LOST
-    uint16_t waiters_head;  // 0xFFFF = none
+struct PageEntry {  // 16 B, entrada de la tabla de páginas local
+    uint8_t state;  // page_state_t
+    uint8_t flags;  // ALLOCATED | HOME | LOST
+    uint16_t waiters_head;  // cabeza de la lista de hilos esperando esta página (0xFFFF = ninguno)
     uint32_t version;
     uint32_t alloc_id;
     uint32_t alloc_order;
 };
 
-// PageEntry.flags bits (design table 3.1) and the "no waiter" marker of waiters_head.
+// Bits de PageEntry.flags (tabla 3.1) y la marca "sin esperadores" de waiters_head.
 constexpr uint8_t PG_ALLOCATED = 1;
-constexpr uint8_t PG_HOME = 2;  // this node is the page's home
-constexpr uint8_t PG_LOST = 4;  // the home died
+constexpr uint8_t PG_HOME = 2;  // este nodo es el home de la página
+constexpr uint8_t PG_LOST = 4;  // el home murió
 constexpr uint16_t NO_WAITER = 0xFFFF;
 
-struct DirEntry {  // 24 B, directory kept by the home node
+// Directorio: el home de cada página anota quién tiene copia. Es lo que permite mantener la
+// coherencia sin un servidor central.
+struct DirEntry {  // 24 B, la mantiene el nodo home
     uint16_t owner;
     uint8_t state;
-    uint8_t busy;
+    uint8_t busy;  // hay una transacción en curso: las demás peticiones esperan en cola (FIFO)
     uint16_t queue_head;
     uint16_t queue_tail;
-    uint64_t copyset;  // bitmap, hence max_nodes <= 64
+    uint64_t copyset;  // bitmap de nodos con copia, por eso max_nodes <= 64
     uint32_t version;
     uint16_t replica_node;
     uint16_t txn_idx;
 };
 
+// Transacción en curso en el home (por ejemplo, esperando confirmaciones de invalidación).
 struct HomeTxn {  // 24 B
     uint32_t page_id;
     uint16_t requester;
@@ -45,7 +48,7 @@ struct HomeTxn {  // 24 B
     uint64_t started_ms;
 };
 
-struct QueuedReq {  // 12 B
+struct QueuedReq {  // 12 B, petición en espera de que la página se desocupe
     uint16_t requester;
     uint8_t access;
     uint8_t pad0;
@@ -54,20 +57,22 @@ struct QueuedReq {  // 12 B
     uint16_t pad1;
 };
 
-// Touched from the SIGSEGV handler: no constructors that allocate, one cache line per slot.
+// Ranura de un fallo de página. La toca el manejador de SIGSEGV, que solo puede usar
+// operaciones async-signal-safe: por eso se preasigna (sin malloc) y usa un atómico y un
+// semáforo. alignas(64) = una línea de caché por ranura, para evitar "false sharing".
 struct alignas(64) FaultSlot {  // 64 B
     void* addr;
     uint32_t page_id;
     uint8_t access;
-    std::atomic<uint8_t> in_use;
+    std::atomic<uint8_t> in_use;  // se toma con compare-and-swap, sin locks
     int16_t result;
     int32_t tid;
     uint16_t next_waiter;
     uint16_t pad;
-    sem_t done;
+    sem_t done;  // el hilo que falló duerme aquí hasta que llegue la página
 };
 
-struct NodeInfo {  // 48 B
+struct NodeInfo {  // 48 B, datos de un nodo del clúster
     uint16_t node_id;
     uint8_t state;
     uint8_t slot;
@@ -79,8 +84,8 @@ struct NodeInfo {  // 48 B
     uint8_t pad[7];
 };
 
-// Deviation from the design: Annex A keeps a trailing `uint32_t pad1`, which makes the
-// struct 72 B because of uint64_t alignment. Dropping it gives the intended 64 B.
+// Desviación del diseño: el anexo A deja un `uint32_t pad1` al final, lo que lleva la estructura
+// a 72 B por la alineación de uint64_t. Sin él quedan los 64 B previstos.
 struct AllocRecord {  // 64 B
     uint32_t alloc_id;
     uint16_t owner_node;

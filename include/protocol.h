@@ -1,6 +1,6 @@
-// KADP wire format (design document, section 6.2): 40-byte header, big-endian integers,
-// Fletcher-32 payload checksum. Everything is serialised field by field; a struct is never
-// copied onto the network, because compiler padding could change the layout.
+// Formato de red KADP (sección 6.2): cabecera de 40 bytes, enteros en big-endian y checksum
+// Fletcher-32 de los datos. Todo se serializa campo por campo; nunca se copia un struct crudo,
+// porque el relleno del compilador (y el orden de bytes) podría cambiar el formato.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -9,47 +9,46 @@
 #include "kadp_types.h"
 
 constexpr size_t KADP_MAX_PAYLOAD = 65536;
-constexpr uint16_t NODE_NONE = 0xFFFF;  // src_node of a node that has no ID yet
-constexpr uint16_t NODE_ALL = 0xFFFF;   // dst_node meaning "every node"
+constexpr uint16_t NODE_NONE = 0xFFFF;  // src_node de un nodo que aún no tiene ID
+constexpr uint16_t NODE_ALL = 0xFFFF;  // dst_node que significa "todos los nodos"
 
-// Decoded form of the header. This is NOT the wire layout; use the functions below.
+// Cabecera ya decodificada. NO es el formato en la red; usar las funciones de abajo.
 struct Header {
-    uint8_t type = 0;  // kadp_type: class in the high nibble, code in the low one
-    uint16_t flags = 0;  // kadp_flags bits
+    uint8_t type = 0;  // kadp_type: clase en el nibble alto, código en el bajo
+    uint16_t flags = 0;  // bits de kadp_flags
     uint16_t src_node = NODE_NONE;
     uint16_t dst_node = NODE_ALL;
-    uint32_t seq = 0;  // a reply repeats the seq of its request
+    uint32_t seq = 0;  // la respuesta repite el seq de su petición
     uint32_t page_id = 0;
     uint32_t page_version = 0;
     uint32_t payload_len = 0;
-    uint32_t checksum = 0;  // Fletcher-32 of the payload, 0 when there is none
-    int16_t status = 0;  // 0 or a DSM_E* code in replies
-    // magic and version are not stored: encode always writes the current ones and decode
-    // rejects anything else.
+    uint32_t checksum = 0;  // Fletcher-32 de los datos, 0 si no hay
+    int16_t status = 0;  // 0 o un código DSM_E* en respuestas
+    // magic y version no se guardan: encode escribe siempre los actuales y decode rechaza otros.
 };
 
-inline uint8_t msg_class(uint8_t type) { return type >> 4; }  // what the listener routes on
+inline uint8_t msg_class(uint8_t type) { return type >> 4; }  // por esto enruta el listener
 
-// Fletcher-32 over 16-bit words (a trailing odd byte is padded with zero). Empty input gives 0.
+// Fletcher-32 sobre palabras de 16 bits (un byte impar final se rellena con cero). Vacío da 0.
 uint32_t fletcher32(const void* data, size_t len);
 
-// Writes exactly KADP_HDR_LEN bytes. The 6 reserved bytes are sent as zero.
+// Escribe exactamente KADP_HDR_LEN bytes. Los 6 reservados van en cero.
 void header_encode(const Header& h, uint8_t out[KADP_HDR_LEN]);
 
-// DSM_OK, or DSM_EPROTO if magic or version are wrong or payload_len > KADP_MAX_PAYLOAD.
-// The caller should close the connection on DSM_EPROTO (framing can no longer be trusted).
+// DSM_OK, o DSM_EPROTO si magic o version están mal o payload_len > KADP_MAX_PAYLOAD.
+// Ante DSM_EPROTO hay que cerrar la conexión (ya no se sabe dónde empieza cada trama).
 int header_decode(const uint8_t in[KADP_HDR_LEN], Header& out);
 
-// Builds a whole message: sets payload_len and checksum from the payload, then appends it.
-// DSM_EINVAL if the payload is too large or null with a non-zero length.
+// Arma el mensaje completo: calcula payload_len y checksum y agrega los datos.
+// DSM_EINVAL si son demasiado grandes, o nulos con largo distinto de cero.
 int frame_build(Header h, const void* payload, size_t len, std::vector<uint8_t>& out);
 
-// Checks a received payload against h.payload_len and h.checksum. DSM_EPROTO on mismatch
-// (the receiver answers KADP_ERROR(DSM_EPROTO) and the sender retries).
+// Compara los datos recibidos con h.payload_len y h.checksum. DSM_EPROTO si no coinciden
+// (el receptor responde KADP_ERROR(DSM_EPROTO) y el emisor reintenta).
 int payload_verify(const Header& h, const void* payload);
 
-// Big-endian field writer/reader for payloads. The reader never reads past the end: on
-// overrun it returns 0 and ok() turns false, so check ok() once after a group of reads.
+// Escritor/lector big-endian para los datos. El lector nunca se pasa del final: si falta
+// espacio devuelve 0 y ok() queda en false; basta revisar ok() tras un grupo de lecturas.
 class ByteWriter {
 public:
     explicit ByteWriter(std::vector<uint8_t>& buf) : buf_(buf) {}
@@ -83,7 +82,7 @@ private:
         pos_ += n;
         return true;
     }
-    // All-or-nothing: a read that does not fully fit consumes nothing and returns 0.
+    // Todo o nada: una lectura que no cabe completa no consume nada y devuelve 0.
     uint64_t be(size_t n) {
         if (!take(n)) return 0;
         uint64_t v = 0;

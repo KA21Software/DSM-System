@@ -1,11 +1,11 @@
-// Cluster membership (design document, section 7): finding a free slot, joining or founding
-// the cluster, the replicated node table, the heartbeat, and (E3) the official end of a node:
-// LEAVE for a clean exit, NODE_DEAD broadcast by the coordinator after the heartbeat gave up.
-// Every node that learns that a node is gone runs the down handler once, which is how the
-// directory, pager, locks and barriers clean up.
+// Membresía del clúster (sección 7): buscar un slot libre, unirse o fundar el clúster, la tabla
+// de nodos replicada, el heartbeat (latido periódico para detectar caídas) y el final oficial
+// de un nodo: LEAVE si sale limpio, NODE_DEAD difundido por el coordinador cuando el heartbeat
+// se rinde. Cada nodo que se entera ejecuta el "down handler" una sola vez; así limpian el
+// directorio, el pager, los locks y las barreras.
 //
-// Still a deviation from section 7.1: a JOIN that reaches a non-coordinator is rejected, not
-// forwarded; the joiner's own probe walks hosts x slots until it reaches the coordinator.
+// Sigue habiendo una desviación de la sección 7.1: un JOIN a un no coordinador se rechaza, no
+// se reenvía; el que entra recorre hosts x slots hasta dar con el coordinador.
 #pragma once
 #include <atomic>
 #include <condition_variable>
@@ -22,8 +22,8 @@
 #include "kadp_types.h"
 #include "network.h"
 
-// Ports this node uses in a given slot (design section 2.4): port = port_base +
-// port_stride * slot + offset, offsets 0 data, 1 control, 2 heartbeat, 3 web.
+// Puertos de este nodo en un slot (sección 2.4): port = port_base + port_stride * slot +
+// offset, con offsets 0 datos, 1 control, 2 heartbeat, 3 web.
 struct NodePorts {
     uint16_t data, ctrl, hb, web;
 };
@@ -36,60 +36,60 @@ public:
     Membership(const Membership&) = delete;
     Membership& operator=(const Membership&) = delete;
 
-    // Binds this node's control and heartbeat ports (trying slot 0, 1, 2... as section 7.1
-    // describes), then either joins an existing cluster or founds one. On DSM_OK, my_id() and
-    // slot() are valid, the node table has at least this node, and the heartbeat is running.
-    // DSM_ECONFIG: a reachable coordinator rejected us (different config_hash). DSM_EFULL:
-    // the cluster already used every id. DSM_ENET: every port in the slot range is busy.
+    // Abre los puertos de control y heartbeat (probando slot 0, 1, 2... como dice la sección 7.1)
+    // y luego se une a un clúster existente o funda uno. Con DSM_OK, my_id() y slot() son válidos,
+    // la tabla tiene al menos este nodo y el heartbeat corre.
+    // DSM_ECONFIG: un coordinador nos rechazó (config_hash distinto). DSM_EFULL: ya se usaron
+    // todos los id. DSM_ENET: todos los puertos de los slots están ocupados.
     int join();
     void stop();
 
-    // Tells the others this node is leaving (LEAVE). The caller then tears the node down.
+    // Avisa a los demás que este nodo se va (LEAVE). Luego el que llama lo desmonta.
     void leave();
 
     node_id_t my_id() const { return my_id_; }
     uint8_t slot() const { return slot_; }
-    // Coordinator = lowest-id node that is neither DEAD nor LEFT (section 7.2). A SUSPECT
-    // node keeps the role: handing it over on a missed heartbeat would flip it back and forth.
+    // Coordinador = el nodo de menor id que no esté DEAD ni LEFT (sección 7.2). Un nodo SUSPECT
+    // conserva el rol: pasarlo por un latido perdido lo haría ir y venir.
     bool is_coordinator() const;
-    node_id_t coordinator_id() const;  // NODE_NONE if there is none
+    node_id_t coordinator_id() const;  // NODE_NONE si no hay
 
-    // The control listener belongs here because JOIN is the first thing it serves; the
-    // control plane (allocation, names, queries, locks) registers its classes on it too.
+    // El listener de control vive aquí porque JOIN es lo primero que atiende; el plano de control
+    // (reservas, nombres, consultas, locks) registra sus clases en él.
     Network& ctrl_net() { return ctrl_net_; }
 
-    // Wiring done by dsm.cpp before join(); membership does not know the other modules.
+    // Conexiones que hace dsm.cpp antes de join(); membresía no conoce a los otros módulos.
     using DownHandler = std::function<void(node_id_t node, bool left)>;
     using SendFn = std::function<int(node_id_t dst, Header h, const void* payload, size_t len)>;
     void set_down_handler(DownHandler fn) { down_handler_ = std::move(fn); }
     void set_send_fn(SendFn fn) { send_fn_ = std::move(fn); }
-    // Offered every KADP_ERROR / reply that arrives on the control channel before membership
-    // looks at it; true means somebody else's call() consumed it.
+    // Se le ofrece cada KADP_ERROR / respuesta del canal de control antes de que membresía la mire;
+    // true significa que era de un call() de otro y ya se consumió.
     void set_reply_hook(std::function<bool(const Header&, const uint8_t*)> fn) { reply_hook_ = std::move(fn); }
     uint64_t bytes_sent() const { return ctrl_net_.bytes_sent() + hb_net_.bytes_sent(); }
     uint64_t bytes_received() const { return ctrl_net_.bytes_received() + hb_net_.bytes_received(); }
     void set_free_pages_fn(std::function<uint32_t()> fn) { free_pages_fn_ = std::move(fn); }
-    // Names table that rides in JOIN_ACK: export fills a payload and returns the entry count;
-    // import receives the same bytes at the joiner.
+    // Tabla de nombres que viaja en el JOIN_ACK: export llena los datos y devuelve cuántas
+    // entradas; import recibe los mismos bytes en el nodo que entra.
     void set_names_hooks(std::function<uint16_t(std::vector<uint8_t>&)> exp,
                          std::function<void(const uint8_t*, size_t, uint16_t)> imp) {
         names_export_ = std::move(exp);
         names_import_ = std::move(imp);
     }
 
-    // Marks a node DEAD or LEFT (once) and runs the down handler. Used by the heartbeat
-    // thread, by NODE_DEAD / LEAVE, and by tests.
+    // Marca un nodo DEAD o LEFT (una vez) y ejecuta el down handler. La usan el hilo de heartbeat,
+    // NODE_DEAD / LEAVE y las pruebas.
     void mark_down(node_id_t id, node_state_t how);
 
-    // For the console/HTML queries (B5) and for modules (pager, directory) that need a
-    // peer's address and data-channel port once they are built.
+    // Para las consultas de consola/HTML y para los módulos que necesitan la dirección y el puerto
+    // de datos de otro nodo.
     bool node_info(node_id_t id, NodeInfo& out) const;
     std::vector<NodeInfo> snapshot() const;
 
 private:
     bool bind_slot();
     bool found_cluster();
-    int join_existing();  // DSM_OK, DSM_ENODEDOWN (nobody answered: go found), or a rejection
+    int join_existing();  // DSM_OK, DSM_ENODEDOWN (nadie contestó: fundar) o un rechazo
     void send_heartbeats();
     void check_missed_heartbeats();
     void heartbeat_loop();
@@ -105,23 +105,25 @@ private:
     void send_to_others(Header h, const void* payload, size_t len, node_id_t skip);
     void announce_dead(node_id_t id);
 
-    node_id_t add_node_locked(const NodeInfo& info);  // caller holds nodes_lock_ exclusively
+    node_id_t add_node_locked(const NodeInfo& info);  // el que llama tiene nodes_lock_ en modo exclusivo
 
     const Config& cfg_;
     uint8_t slot_ = 0;
-    uint32_t local_ipv4_ = 0;  // host byte order; set by bind_slot()
+    uint32_t local_ipv4_ = 0;  // orden de bytes del host; lo fija bind_slot()
     node_id_t my_id_ = NODE_NONE;
     std::atomic<uint32_t> seq_{1};
 
     Network ctrl_net_, hb_net_;
 
+    // shared_mutex = lock de lectores/escritores: muchos hilos leen la tabla a la vez, pero para
+    // modificarla se necesita acceso exclusivo.
     mutable std::shared_mutex nodes_lock_;
-    std::vector<NodeInfo> nodes_;                       // index == node_id, size == known nodes
-    std::vector<std::shared_ptr<Connection>> ctrl_conn_;  // coordinator's link to each joiner
-    std::vector<std::shared_ptr<Connection>> hb_conn_;    // per-peer heartbeat link, not replicated
+    std::vector<NodeInfo> nodes_;  // índice == node_id, tamaño == nodos conocidos
+    std::vector<std::shared_ptr<Connection>> ctrl_conn_;  // enlace del coordinador con cada nodo que entró
+    std::vector<std::shared_ptr<Connection>> hb_conn_;  // enlace de heartbeat por nodo, no se replica
 
-    // Matches the reply to our own outstanding JOIN by seq; a node only ever has one of
-    // these in flight (itself), so a single slot is enough (no map needed).
+    // Empareja por seq la respuesta de nuestro JOIN pendiente; un nodo solo tiene uno en vuelo
+    // (el suyo), así que basta una casilla (sin mapa). Se espera con una variable de condición.
     std::mutex join_wait_lock_;
     std::condition_variable join_wait_cv_;
     bool join_wait_pending_ = false;
@@ -139,6 +141,6 @@ private:
     std::function<uint16_t(std::vector<uint8_t>&)> names_export_;
     std::function<void(const uint8_t*, size_t, uint16_t)> names_import_;
 
-    std::thread hb_thread_;
-    std::atomic<bool> running_{false};
+    std::thread hb_thread_;  // hilo dedicado a enviar y vigilar latidos
+    std::atomic<bool> running_{false};  // atómico: bandera para pedirle al hilo que termine
 };

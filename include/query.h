@@ -1,7 +1,7 @@
-// Statistics and the console (design sections 9.6 and 10). Answers the STATS, PAGE_TABLE and
-// ALLOCS requests of other nodes, gathers their answers for the console commands, and runs
-// the console thread. Queries are plain control-plane calls, so a node that is down just
-// shows up as unreachable in the output.
+// Estadísticas y consola (secciones 9.6 y 10). Responde los pedidos STATS, PAGE_TABLE y ALLOCS
+// de otros nodos, junta sus respuestas para los comandos de consola y corre el hilo de consola.
+// Las consultas son llamadas normales del plano de control, así un nodo caído simplemente
+// aparece como inalcanzable.
 #pragma once
 #include <atomic>
 #include <functional>
@@ -24,25 +24,26 @@ public:
         : cfg_(cfg), mem_(mem), ms_(ms), data_net_(data_net), dir_(dir), alloc_(alloc), names_(names), cp_(cp) {}
     ~Query() { stop_console(); }
 
-    // Control listener: STATS_REQUEST, PAGE_TABLE_REQUEST, ALLOCS_REQUEST.
+    // Listener de control: STATS_REQUEST, PAGE_TABLE_REQUEST, ALLOCS_REQUEST.
     void on_message(const std::shared_ptr<Connection>& conn, const Header& h, const uint8_t* payload);
 
     void local_stats(dsm_stats_t& out);
     int node_stats(node_id_t node, dsm_stats_t& out);
     int global_stats(dsm_stats_t& out);
 
-    // Runs one console command and returns its output. `quit` is set by the quit command.
+    // Ejecuta un comando de consola y devuelve su salida. El comando quit activa `quit`.
     std::string run_command(const std::string& line, bool& quit);
 
-    // Reads commands from stdin until EOF or quit. `on_quit` ends the node.
+    // Lee comandos de stdin hasta EOF o quit, en un hilo aparte para no bloquear a la aplicación.
+    // `on_quit` termina el nodo.
     void start_console(std::function<void()> on_quit);
     void stop_console();
 
 private:
     struct PageRow {
         uint32_t page, version, alloc_id, alloc_order;
-        uint8_t local_state;  // page_state_t at the node that answered
-        uint8_t dir_state;    // dir_state_t, or kNoDir
+        uint8_t local_state;  // page_state_t en el nodo que respondió
+        uint8_t dir_state;  // dir_state_t, o kNoDir
         uint8_t busy, lost;
         uint16_t owner;
         uint64_t copyset;

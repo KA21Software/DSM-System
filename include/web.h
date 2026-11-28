@@ -1,6 +1,6 @@
-// Minimal HTTP/1.0 server for the HTML view of the console commands (design section 10.3).
-// One thread, one request at a time, no libraries: it only turns a path into a console
-// command and wraps the text in a page that reloads itself every 2 seconds.
+// Servidor HTTP/1.0 mínimo para ver en HTML los comandos de consola (sección 10.3). Un solo
+// hilo, una petición a la vez, sin bibliotecas: convierte la ruta en un comando de consola y
+// envuelve el texto en una página que se recarga cada 2 segundos.
 #pragma once
 #include <atomic>
 #include <thread>
@@ -11,7 +11,7 @@ class Web {
 public:
     explicit Web(Query& query) : query_(query) {}
     ~Web() { stop(); }
-    // False if the port cannot be bound (the node keeps running without the page).
+    // False si no se puede abrir el puerto (el nodo sigue funcionando sin la página).
     bool start(uint16_t port);
     void stop();
 
