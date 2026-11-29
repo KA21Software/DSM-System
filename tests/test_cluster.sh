@@ -1,14 +1,14 @@
 #!/bin/bash
-# Integration test: runs apps/selftest_dsm on N nodes (processes of this PC) and checks that
-# every node reports PASS. Also checks that touching an unallocated page ends with ENOTALLOC.
-# Usage: tests/test_cluster.sh [nodes]   (needs `make` first; default 3 nodes)
+# Prueba de integración: corre selftest_dsm en N nodos (procesos de esta PC) y verifica que
+# todos digan PASS. También que tocar una página no reservada termine con ENOTALLOC.
+# Uso: tests/test_cluster.sh [nodos]   (requiere `make`; por defecto 3)
 set -u
 cd "$(dirname "$0")/.."
 NODES=${1:-3}
 T=$(mktemp -d)
 sed "s/max_nodes = 8/max_nodes = $NODES/; s#dir = ./logs#dir = $T/logs#; s/node_memory = .*/node_memory = 4M/" conf/dsm.conf > "$T/dsm.conf"
 
-run_cluster() {  # $1 = extra argument for the app ("" or notalloc), $2 = output prefix
+run_cluster() {  # $1 = argumento extra ("" o notalloc), $2 = prefijo
     local PIDS=()
     for ((i = 0; i < NODES; i++)); do
         build/apps/selftest_dsm "$T/dsm.conf" "$NODES" $1 > "$T/$2$i.out" 2>&1 < /dev/null &

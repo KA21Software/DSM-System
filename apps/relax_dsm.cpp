@@ -1,23 +1,19 @@
-// Relaxation technique on the DSM: every interior cell is replaced by the average of its four
-// neighbours until no cell changes by more than the precision.
+// Técnica de relajación sobre la DSM: cada celda interior se reemplaza por el promedio de sus
+// cuatro vecinas hasta que ninguna cambie más que la precisión.
 //
-// Adapted from src/shared_architecture/main.c of
+// Adaptado de src/shared_architecture/main.c de
 // github.com/Adamouization/Relaxation-Technique-Parallel-Computing
-// (MIT License, (c) 2018 Adam Jaamour; license text in apps/LICENSE-relaxation).
-// What stays the same: the update rule of relaxation_runner() (average of left, right, up and
-// down), the fixed boundary values and the stop test "all updates differ by less than the
-// precision". What changes:
-//   - a "thread" is now a node: each node relaxes its own block of rows (the original makes
-//     every thread sweep the whole array);
-//   - the array is a pair of named DSM allocations (dsm_alloc_named) instead of malloc'ed
-//     rows of pointers, and the update is double buffered (Jacobi) so the result does not
-//     depend on the order of the updates and can be checked against a sequential run;
-//   - the per-cell pthread mutexes are gone: one dsm_barrier per iteration separates the
-//     phases, and the convergence test reduces one value per node through shared memory;
-//   - rand() is replaced by a hash of (row, column), so every node can fill its own rows.
+// (licencia MIT, (c) 2018 Adam Jaamour; texto en apps/LICENSE-relaxation).
+// Se mantiene: la regla de actualización de relaxation_runner(), los bordes fijos y el criterio
+// de parada. Cambia:
+//   - un "hilo" ahora es un nodo y cada uno relaja su propio bloque de filas;
+//   - el arreglo son dos reservas con nombre y se usa doble buffer (Jacobi), así el resultado no
+//     depende del orden de las actualizaciones y se puede comparar con una corrida secuencial;
+//   - desaparecen los mutex por celda: una dsm_barrier por iteración separa las fases;
+//   - rand() se reemplaza por un hash de (fila, columna).
 //
-// Usage: relax_dsm <dsm.conf> <dim> <precision> <max iterations> <print 0|1> <nodes>
-// Start it once per node, node 0 first.
+// Uso: relax_dsm <dsm.conf> <dim> <precisión> <máx. iteraciones> <imprimir 0|1> <nodos>
+// Se arranca una vez por nodo, primero el nodo 0.
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -35,12 +31,12 @@ namespace {
 long dim, maxIter, numOfNodes;
 double precision;
 int me;
-double *gridA, *gridB;  // the two buffers
-double* diffs;          // one page per node and per parity: this node's largest update
+double *gridA, *gridB;  // los dos buffers
+double* diffs;  // una página por nodo y por paridad: su mayor cambio
 
 constexpr size_t kPage = 4096;
 
-// Deterministic stand-in for (double)(rand() % 100): a value in [0, 100) from (row, column).
+// Sustituto determinista de (double)(rand() % 100): un valor en [0, 100) según (fila, columna).
 double element(long i, long j) {
     uint64_t x = (static_cast<uint64_t>(i) << 32) ^ static_cast<uint64_t>(j);
     x += 0x9E3779B97F4A7C15ULL;
@@ -58,8 +54,8 @@ void barrier(uint32_t id) {
     }
 }
 
-// Rows [start, end) of `rows` for worker `id` of `workers`; the first workers get one row
-// fewer when the division is not exact (same rule as mm_dsm and the original mm_pthreads).
+// Filas [start, end) de `rows` para el trabajador `id` de `workers`; los primeros reciben una
+// menos cuando la división no es exacta (misma regla que mm_dsm).
 void partition(long rows, long id, long workers, long& start, long& end) {
     long base = rows / workers, remainder = rows % workers;
     if (id < workers - remainder) {
@@ -97,10 +93,12 @@ int main(int argc, char** argv) {
     printf("[node %d] up, waiting for %ld nodes...\n", me, numOfNodes);
     while (dsm_num_nodes() < numOfNodes) usleep(100000);
 
-    // Every node asks for the same names; the first one creates them, the rest get the same pages.
+    // Todos piden los mismos nombres; el primero los crea y el resto obtiene las mismas páginas.
     size_t grid_bytes = static_cast<size_t>(dim) * dim * sizeof(double);
     gridA = static_cast<double*>(dsm_alloc_named("relax_a", grid_bytes));
     gridB = static_cast<double*>(dsm_alloc_named("relax_b", grid_bytes));
+    // Un valor por página para evitar "false sharing": si dos nodos escribieran en la misma página,
+    // esta iría y vendría entre ellos aunque no compartan datos.
     diffs = static_cast<double*>(dsm_alloc_named("relax_diffs", 2 * numOfNodes * kPage));
     if (!gridA || !gridB || !diffs) {
         fprintf(stderr, "[node %d] cannot allocate the arrays: %s (raise node_memory or max_nodes in dsm.conf)\n", me,
@@ -109,8 +107,8 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Each node fills its own rows, boundaries included, in both buffers: the boundary
-    // never changes, so the buffer that is not being written must hold it too.
+    // Cada nodo llena sus filas, bordes incluidos, en ambos buffers: el borde nunca cambia, así que
+    // el buffer que no se está escribiendo también debe tenerlo.
     long s, e;
     partition(dim, me, numOfNodes, s, e);
     for (long i = s; i < e; i++)
@@ -118,13 +116,13 @@ int main(int argc, char** argv) {
     barrier(1);
 
     long is, ie;
-    partition(dim - 2, me, numOfNodes, is, ie);  // interior rows 1..dim-2
+    partition(dim - 2, me, numOfNodes, is, ie);  // filas interiores 1..dim-2
     printf("[node %d] interior rows %ld..%ld of %ld, grid %ldx%ld ready\n", me, is + 1, ie, dim - 2, dim, dim);
 
-    // Jacobi sweeps. Reads go to `cur`, writes to `nxt`; one barrier per sweep means nobody
-    // starts the next sweep (which overwrites the old `cur`) while a neighbour still reads it.
-    // Each node publishes its largest update in its own page of `diffs`, on a parity that
-    // alternates, so reading everybody's value never races with the next sweep's write.
+    // Iteraciones Jacobi. Se lee de `cur` y se escribe en `nxt`; una barrera por iteración impide
+    // que alguien empiece la siguiente (que sobrescribe el `cur` anterior) mientras un vecino aún lo
+    // lee. Cada nodo publica su mayor cambio en su propia página de `diffs`, alternando la paridad,
+    // así leer los valores de todos nunca compite con la escritura de la iteración siguiente.
     double *cur = gridA, *nxt = gridB;
     const size_t per_page = kPage / sizeof(double);
     struct timeval t0, t1;
@@ -157,8 +155,8 @@ int main(int argc, char** argv) {
     double elapsed = static_cast<double>(t1.tv_sec - t0.tv_sec) + static_cast<double>(t1.tv_usec - t0.tv_usec) / 1e6;
     printf("[node %d] %ld iterations (%s), time %f sec\n", me, iter, converged ? "converged" : "iteration limit", elapsed);
 
-    // Node 0 repeats the same sweeps on one private array and compares every cell: the sweep
-    // is deterministic (same operations in the same order), so the results must be identical.
+    // El nodo 0 repite las mismas iteraciones en un arreglo privado y compara cada celda: el cálculo
+    // es determinista, así que los resultados deben ser idénticos.
     int ok = 1;
     if (me == 0) {
         std::vector<double> a(dim * dim), b(dim * dim);
@@ -182,7 +180,7 @@ int main(int argc, char** argv) {
                 printf("\n");
             }
     }
-    barrier(3);  // nobody leaves while node 0 still reads pages that live on other nodes
+    barrier(3);  // nadie sale mientras el nodo 0 aún lee páginas de otros nodos
     printf("[node %d] %s\n", me, ok ? "RESULT: OK" : "RESULT: FAIL");
     dsm_shutdown();
     return ok ? 0 : 1;

@@ -1,3 +1,5 @@
+# Compila la biblioteca estática libdsm.a, las pruebas y las aplicaciones.
+# -pthread habilita los hilos POSIX; -MMD -MP genera dependencias de los encabezados.
 CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -g -Wall -Wextra -pthread
 CPPFLAGS += -Iinclude -MMD -MP
@@ -21,6 +23,7 @@ endif
 .PHONY: all test itest clean demo
 all: $(LIB_DEP) $(TESTS) $(APPS)
 
+# Biblioteca estática: se copia dentro de cada ejecutable que la enlaza.
 $(LIB): $(OBJS)
 	ar rcs $@ $^
 
@@ -36,10 +39,11 @@ $(BUILD)/apps/%: apps/%.cpp $(LIB_DEP)
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LIB_DEP) $(LDLIBS) -o $@
 
+# make test: pruebas unitarias.
 test: $(TESTS)
 	@for t in $(TESTS); do echo "== $$t"; $$t || exit 1; done
 
-# Integration tests: several processes of this PC acting as nodes (a few minutes).
+# make itest: pruebas de integración, varios procesos de esta PC haciendo de nodos (minutos).
 itest: all
 	tests/test_cluster.sh 3
 	tests/test_cluster.sh 4

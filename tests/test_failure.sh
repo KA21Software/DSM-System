@@ -1,13 +1,15 @@
 #!/bin/bash
-# Membership test with 3 idle nodes: one holds a lock and is killed (kill -9). The survivors
-# must see it DEAD in about 5 s (nodes command of the console), the waiter must get the lock
-# the dead node held, and a node that quits through the console must show as LEFT.
-# Usage: tests/test_failure.sh   (needs `make` first)
+# Prueba de membresía con 3 nodos ociosos: uno toma un lock y se mata (kill -9). Los demás deben
+# verlo DEAD en unos 5 s (comando nodes de la consola), el que esperaba debe obtener el lock del
+# muerto, y un nodo que sale por consola debe aparecer como LEFT.
+# Uso: tests/test_failure.sh   (requiere `make`)
 set -u
 cd "$(dirname "$0")/.."
 T=$(mktemp -d)
 sed "s/max_nodes = 8/max_nodes = 4/; s#dir = ./logs#dir = $T/logs#" conf/dsm.conf > "$T/dsm.conf"
 export DSM_CONSOLE=1
+# mkfifo crea tuberías con nombre (comunicación entre procesos) para escribirles comandos a las
+# consolas de los nodos 0 y 2.
 mkfifo "$T/in0" "$T/in2"
 
 build/apps/idle_dsm "$T/dsm.conf" 60 plain < "$T/in0" > "$T/n0.out" 2>&1 &
@@ -19,6 +21,7 @@ P2=$!; exec 9> "$T/in2"; sleep 3
 
 echo "nodes" >&8; sleep 1
 echo "== nodes before the kill (node 0)"; grep -E "^ *[0-9]+ " "$T/n0.out"
+# kill -9 (SIGKILL) no se puede capturar: simula una caída brusca, sin LEAVE.
 kill -9 $P1
 echo "kill -9 of node 1 (holds lock 5)"; sleep 9
 echo "nodes" >&8; echo "nodes" >&9; echo "stats" >&9; sleep 1

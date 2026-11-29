@@ -1,4 +1,4 @@
-// The real checks are the static_asserts in kadp_structs.h: if they fail, this does not compile.
+// La verificación real son los static_assert de kadp_structs.h: si fallan, esto no compila.
 #include <cstdio>
 
 #include "kadp_structs.h"

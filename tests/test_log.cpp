@@ -1,3 +1,4 @@
+// Prueba del logger: niveles y filtrado.
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -21,7 +22,7 @@ int main() {
     const std::string dir = "build/test_logs";
     remove((dir + "/node-t.log").c_str());
 
-    CHECK(!log_init(dir, "VERBOSE", "t"));  // unknown level rejected
+    CHECK(!log_init(dir, "VERBOSE", "t"));  // nivel desconocido: rechazado
     CHECK(log_init(dir, "INFO", "t"));
 
     LOG_ERROR("seq=%u page_id=%u error", 7u, 42u);
@@ -32,7 +33,7 @@ int main() {
     const std::string path = dir + "/node-t.log";
     CHECK(count_lines(path, "[ERROR] seq=7 page_id=42") == 1);
     CHECK(count_lines(path, "[INFO] info visible") == 1);
-    CHECK(count_lines(path, "debug hidden") == 0);  // filtered by level
+    CHECK(count_lines(path, "debug hidden") == 0);  // filtrado por nivel
 
     puts("test_log OK");
     return 0;

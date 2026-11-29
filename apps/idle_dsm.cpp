@@ -1,12 +1,12 @@
-// A node that does nothing but stay in the cluster, for demos of the console, of membership
-// (a node killed or leaving) and of the lock cleanup after a node dies.
+// Un nodo que solo permanece en el clúster, para demostrar la consola, la membresía (un nodo
+// que muere o sale) y la liberación de locks cuando un nodo muere.
 //
-// Usage: idle_dsm <dsm.conf> <seconds> [plain|holder|waiter]
-//   plain   just stays (default)
-//   holder  takes dsm_lock(5) and keeps it until it exits or is killed
-//   alloc   creates the named block "demo" (5000 bytes) and writes to it
-//   waiter  after 2 s asks for dsm_lock(5); prints "GOT LOCK" when it gets it
-// With a terminal on stdin (or DSM_CONSOLE=1) the console commands are available.
+// Uso: idle_dsm <dsm.conf> <segundos> [plain|holder|alloc|waiter]
+//   plain   solo se queda (por defecto)
+//   holder  toma dsm_lock(5) y lo conserva hasta salir o ser matado
+//   alloc   crea el bloque con nombre "demo" (5000 bytes) y escribe en él
+//   waiter  a los 2 s pide dsm_lock(5); imprime "GOT LOCK" cuando lo consigue
+// Con una terminal en stdin (o DSM_CONSOLE=1) están disponibles los comandos de consola.
 #include <unistd.h>
 
 #include <cstdio>
@@ -26,6 +26,7 @@ int main(int argc, char** argv) {
     printf("[node %d] up (%s)\n", me, role);
     fflush(stdout);
 
+    // Prueba de exclusión mutua distribuida: holder retiene el lock y waiter queda bloqueado.
     if (!strcmp(role, "holder")) {
         int rc = dsm_lock(5);
         printf("[node %d] holder: lock 5 -> %s\n", me, dsm_strerror(rc));

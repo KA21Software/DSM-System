@@ -1,10 +1,10 @@
-// Cluster self-test: the concurrency scenarios of design table 4.3 plus allocation, names,
-// locks and statistics, run by every node of a cluster at once.
+// Autoprueba del clúster: los escenarios de concurrencia de la tabla 4.3 del diseño, además de
+// reservas, nombres, locks y estadísticas, ejecutados a la vez por todos los nodos.
 //
-// Usage: selftest_dsm <dsm.conf> <nodes> [notalloc]
-// Start it once per node (tests/test_cluster.sh does). Every node prints PASS or FAIL lines
-// and exits 0 only if all of its checks passed. With "notalloc" the program instead touches a
-// page nobody allocated and is expected to die with DSM_ENOTALLOC.
+// Uso: selftest_dsm <dsm.conf> <nodos> [notalloc]
+// Se arranca una vez por nodo (lo hace tests/test_cluster.sh). Cada nodo imprime PASS o FAIL y
+// sale con 0 solo si pasaron todas sus verificaciones. Con "notalloc" toca una página que nadie
+// reservó y se espera que muera con DSM_ENOTALLOC.
 #include <unistd.h>
 
 #include <atomic>
@@ -51,8 +51,10 @@ void* named(const char* name, size_t size) {
     return p;
 }
 
-// Scenario 1: every node updates its own word of the same page, many times, at the same time.
+// Escenario 1: todos actualizan a la vez, muchas veces, su propia palabra de la misma página.
+// (La página rebota entre nodos: false sharing, pero MSI no debe perder escrituras.)
 void t_same_page() {
+    // volatile obliga al compilador a leer y escribir de verdad en memoria en cada acceso.
     volatile uint32_t* w = static_cast<volatile uint32_t*>(named("t1", kPage));
     for (int i = 0; i < 500; i++) w[me] = w[me] + 1;
     sync(10);
@@ -60,22 +62,23 @@ void t_same_page() {
     printf("[node %d] t1 concurrent writes on one page: done\n", me);
 }
 
-// Scenario 2: everybody holds the page in S, then everybody asks to write at once.
+// Escenario 2: todos tienen la página en S y luego todos piden escribir a la vez.
 void t_upgrade() {
     volatile uint32_t* w = static_cast<volatile uint32_t*>(named("t2", kPage));
-    uint32_t seen = w[0] + w[1];  // S copy everywhere
+    uint32_t seen = w[0] + w[1];  // copia S en todos
     (void)seen;
     sync(20);
-    w[me] = me + 1;  // SM_P on every node; the home orders them, losers get PAGE_DATA(M)
+    w[me] = me + 1;  // SM_P en todos; el home los ordena y los demás reciben PAGE_DATA(M)
     sync(21);
     for (int k = 0; k < N; k++) CHECK(w[k] == static_cast<uint32_t>(k + 1), "word %d is %u", k, w[k]);
     printf("[node %d] t2 crossed upgrades: done\n", me);
 }
 
-// Scenario 3: several threads of the same node fault on the same fresh pages.
+// Escenario 3: varios hilos del mismo nodo fallan sobre las mismas páginas nuevas.
 void t_threads() {
     constexpr int kPages = 64, kThreads = 8;
     volatile uint32_t* w = static_cast<volatile uint32_t*>(named("t3", kPages * kPage));
+    // Hilos con std::thread; join() espera a que todos terminen.
     std::vector<std::thread> ts;
     for (int t = 0; t < kThreads; t++)
         ts.emplace_back([=] {
@@ -94,7 +97,8 @@ void t_threads() {
     printf("[node %d] t3 duplicate faults from threads: done\n", me);
 }
 
-// Locks: a counter incremented by every node under dsm_lock.
+// Locks: un contador incrementado por todos los nodos bajo dsm_lock. Sin el lock se perderían
+// incrementos, porque "leer, sumar, escribir" no es atómico (sección crítica).
 void t_lock() {
     volatile uint64_t* c = static_cast<volatile uint64_t*>(named("t4", 8));
     constexpr int kIters = 200;
@@ -109,10 +113,11 @@ void t_lock() {
     printf("[node %d] t4 lock counter = %llu: done\n", me, static_cast<unsigned long long>(*c));
 }
 
-// Scenario 5: each node writes a page homed at its neighbour while the neighbour does the same.
+// Escenario 5: cada nodo escribe en una página del home vecino mientras el vecino hace lo mismo
+// (prueba que no haya interbloqueo entre homes).
 void t_cross_homes() {
     volatile uint64_t* ptrs = static_cast<volatile uint64_t*>(named("t5ptr", 64 * sizeof(uint64_t)));
-    uint8_t* mine = static_cast<uint8_t*>(dsm_alloc(kPage));  // lands in this node's own range
+    uint8_t* mine = static_cast<uint8_t*>(dsm_alloc(kPage));  // cae en el rango propio
     CHECK(mine != nullptr, "alloc");
     ptrs[me] = reinterpret_cast<uint64_t>(mine);
     sync(50);
@@ -128,7 +133,7 @@ void t_cross_homes() {
     printf("[node %d] t5 cross-home access: done\n", me);
 }
 
-// Names: the same name from every node is one block.
+// Nombres: el mismo nombre desde todos los nodos es un solo bloque.
 void t_names() {
     volatile uint64_t* ptrs = static_cast<volatile uint64_t*>(named("t6ptr", 64 * sizeof(uint64_t)));
     void* p = named("shared_name", 10000);
@@ -142,7 +147,7 @@ void t_names() {
     printf("[node %d] t6 names: done\n", me);
 }
 
-// free: contents seen by other nodes must not survive into the next allocation.
+// free: lo que vieron otros nodos no debe sobrevivir en la siguiente reserva.
 void t_free() {
     volatile uint64_t* ptrs = static_cast<volatile uint64_t*>(named("t7ptr", 64 * sizeof(uint64_t)));
     if (me == 0) {
@@ -153,7 +158,7 @@ void t_free() {
     }
     sync(70);
     volatile uint8_t* b = reinterpret_cast<uint8_t*>(ptrs[0]);
-    for (size_t i = 0; i < 3 * kPage; i += 512) CHECK(b[i] == 0xAB, "pattern at %zu", i);  // S copies on every node
+    for (size_t i = 0; i < 3 * kPage; i += 512) CHECK(b[i] == 0xAB, "pattern at %zu", i);  // copias S en todos los nodos
     sync(71);
     if (me == 0) {
         CHECK(dsm_free(const_cast<uint8_t*>(b)) == 0, "free");
@@ -169,18 +174,18 @@ void t_free() {
     printf("[node %d] t7 free and reallocate: done\n", me);
 }
 
-// An allocation that does not fit in one range, and one that does not fit anywhere.
+// Una reserva que no cabe en un rango y otra que no cabe en ningún lado.
 void t_big() {
     volatile uint64_t* ptrs = static_cast<volatile uint64_t*>(named("t8ptr", 64 * sizeof(uint64_t)));
     const size_t range = dsm_home_size();
     if (me == 0) {
-        size_t big = range + 10 * kPage;  // needs two ranges
+        size_t big = range + 10 * kPage;  // necesita dos rangos
         uint8_t* p = static_cast<uint8_t*>(dsm_alloc(big));
         CHECK(p != nullptr, "spanning alloc failed: %s", dsm_strerror(dsm_last_error()));
         if (p) {
             p[0] = 1;
             p[big - 1] = 2;
-            p[range] = 3;  // first byte of the second range
+            p[range] = 3;  // primer byte del segundo rango
             ptrs[0] = reinterpret_cast<uint64_t>(p);
             ptrs[1] = big;
         }
@@ -227,7 +232,7 @@ int main(int argc, char** argv) {
     while (dsm_num_nodes() < N) usleep(100000);
 
     if (argc > 3 && !strcmp(argv[3], "notalloc")) {
-        // Nothing was allocated in the last page of the space: the home must refuse it.
+        // Nada se reservó en la última página del espacio: el home debe rechazarla.
         volatile char* p = static_cast<volatile char*>(dsm_home_base(0)) + dsm_space_size() - 1;
         printf("[node %d] touching an unallocated page...\n", me);
         fflush(stdout);

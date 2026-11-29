@@ -1,13 +1,14 @@
 #!/bin/bash
-# Runs the test applications on N nodes of this PC (mm_dsm and relax_dsm).
-# Usage: tests/test_apps.sh [nodes] [matrix / grid size] [unused]
+# Corre las aplicaciones de prueba (mm_dsm y relax_dsm) en N nodos de esta PC.
+# Uso: tests/test_apps.sh [nodos] [tamaño de matriz / malla] [sin uso]
 set -u
 cd "$(dirname "$0")/.."
 NODES=${1:-3}; SIZE=${2:-256}
 T=$(mktemp -d)
+# Copia temporal de la configuración ajustada a esta prueba.
 sed "s/max_nodes = 8/max_nodes = $NODES/; s#dir = ./logs#dir = $T/logs#; s/node_memory = .*/node_memory = 4M/" conf/dsm.conf > "$T/dsm.conf"
 
-run() {  # $1 = output prefix, rest = command with the config path as first argument
+run() {  # $1 = prefijo de salida, el resto = comando
     local P=$1; shift
     local PIDS=() rc=0
     for ((i = 0; i < NODES; i++)); do

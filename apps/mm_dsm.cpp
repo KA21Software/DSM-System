@@ -1,19 +1,18 @@
-// Dense matrix multiplication C = A * B on the DSM.
+// Multiplicación de matrices densas C = A * B sobre la DSM.
 //
-// Adapted from mm_pthreads.c of github.com/dimitrisstyl7/parallel-computing-project
-// (MIT License, (c) 2024 Dimitris Stylianou, Apostolis Siampanis, Konstantinos Loizidis;
-// license text in apps/LICENSE-mm_pthreads). What stays the same: the command-line meaning of
-// N, K, M, the row partition among workers and the triple loop of matricesMultiplication().
-// What changes:
-//   - a "thread" is now a node: worker id = DSM node id, numOfThreads = number of nodes;
-//   - A, B and C are named allocations of the DSM (dsm_alloc_named) instead of malloc'ed
-//     memory, so every node sees the same pages and they spread over the homes of every node;
-//   - drand48() is replaced by a hash of (matrix, row, column): every node can then fill its
-//     own slice, and any entry can be recomputed independently to verify the result;
-//   - phases are separated with dsm_barrier, run by the coordinator of the cluster.
+// Adaptado de mm_pthreads.c de github.com/dimitrisstyl7/parallel-computing-project
+// (licencia MIT, (c) 2024 Dimitris Stylianou, Apostolis Siampanis, Konstantinos Loizidis;
+// texto en apps/LICENSE-mm_pthreads). Se mantiene: el significado de N, K, M, el reparto de
+// filas entre trabajadores y el triple ciclo de matricesMultiplication(). Cambia:
+//   - un "hilo" ahora es un nodo: id de trabajador = id de nodo DSM;
+//   - A, B y C son reservas con nombre de la DSM en vez de malloc, así todos los nodos ven las
+//     mismas páginas y estas se reparten entre los homes;
+//   - drand48() se reemplaza por un hash de (matriz, fila, columna): cada nodo llena su parte y
+//     cualquier entrada se puede recalcular para verificar;
+//   - las fases se separan con dsm_barrier, administrada por el coordinador.
 //
-// Usage: mm_dsm <dsm.conf> <N> <K> <M> <print 0|1> <nodes>   (A is NxK, B is KxM, C is NxM)
-// Start it once per node, node 0 first.
+// Uso: mm_dsm <dsm.conf> <N> <K> <M> <imprimir 0|1> <nodos>   (A es NxK, B es KxM, C es NxM)
+// Se arranca una vez por nodo, primero el nodo 0.
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -30,7 +29,7 @@ double *A, *B, *C;
 long N, K, M, numOfNodes;
 int me;
 
-// Deterministic stand-in for 3.0 * drand48(): value in [0, 3) from (matrix id, row, col).
+// Sustituto determinista de 3.0 * drand48(): valor en [0, 3) a partir de (matriz, fila, col).
 double element(int matrix, long i, long j) {
     uint64_t x = (static_cast<uint64_t>(matrix) << 56) ^ (static_cast<uint64_t>(i) << 28) ^ static_cast<uint64_t>(j);
     x += 0x9E3779B97F4A7C15ULL;
@@ -40,6 +39,7 @@ double element(int matrix, long i, long j) {
     return 3.0 * static_cast<double>(x >> 11) / 9007199254740992.0;
 }
 
+// Barrera distribuida: ningún nodo pasa de fase hasta que todos terminaron la anterior.
 void barrier(uint32_t phase) {
     int rc = dsm_barrier(phase, static_cast<uint16_t>(numOfNodes));
     if (rc != 0) {
@@ -48,8 +48,8 @@ void barrier(uint32_t phase) {
     }
 }
 
-// Same partition as the original: the first (numOfThreads - remainder) workers get one row
-// fewer than the rest.
+// Mismo reparto que el original: los primeros (numOfThreads - resto) trabajadores reciben una
+// fila menos que los demás.
 void partition(long rows, long id, long workers, long& start, long& end) {
     long numOfElements = rows / workers, remainder = rows % workers;
     if (id < workers - remainder) {
@@ -66,14 +66,15 @@ void matricesMultiplication(int id) {
     partition(N, id, numOfNodes, start, end);
     printf("Node %d: start = %ld, end = %ld\n", id, start, end);
 
-    // Matrix-Matrix multiplication (unchanged from the original)
+    // Multiplicación (sin cambios respecto al original). Cada nodo escribe solo sus filas, así que
+    // no hay condición de carrera en C y no hace falta un lock.
     for (long i = start; i < end; i++)
         for (long k = 0; k < K; k++)
             for (long j = 0; j < M; j++)
                 C[i * M + j] += A[i * K + k] * B[k * M + j];
 }
 
-// Recomputes `samples` entries of C from the generator and compares them.
+// Recalcula `samples` entradas de C con el generador y las compara.
 bool verify(int samples) {
     int bad = 0;
     for (int s = 0; s < samples; s++) {
@@ -116,10 +117,10 @@ int main(int argc, char** argv) {
     printf("[node %d] up, waiting for %ld nodes...\n", me, numOfNodes);
     while (dsm_num_nodes() < numOfNodes) usleep(100000);
 
-    // Every node asks for the same names; the first one creates them, the rest get the same pages.
+    // Todos piden los mismos nombres; el primero los crea y el resto obtiene las mismas páginas.
     A = static_cast<double*>(dsm_alloc_named("A", N * K * sizeof(double)));
     B = static_cast<double*>(dsm_alloc_named("B", K * M * sizeof(double)));
-    C = static_cast<double*>(dsm_alloc_named("C", N * M * sizeof(double)));  // zero-filled, like calloc
+    C = static_cast<double*>(dsm_alloc_named("C", N * M * sizeof(double)));  // llena de ceros, como calloc
     if (!A || !B || !C) {
         fprintf(stderr, "[node %d] cannot allocate the matrices: %s (raise node_memory or max_nodes in dsm.conf)\n", me,
                 dsm_strerror(dsm_last_error()));
@@ -127,7 +128,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Each node fills its own rows of A and of B (same partition as the work).
+    // Cada nodo llena sus filas de A y de B (mismo reparto que el trabajo).
     long s, e;
     partition(N, me, numOfNodes, s, e);
     for (long i = s; i < e; i++)
@@ -155,7 +156,7 @@ int main(int argc, char** argv) {
                 printf("\n");
             }
     }
-    barrier(3);  // nobody leaves while node 0 still reads pages that live on other nodes
+    barrier(3);  // nadie sale mientras el nodo 0 aún lee páginas que viven en otros nodos
     printf("[node %d] %s\n", me, ok ? "RESULT: OK" : "RESULT: FAIL");
     dsm_shutdown();
     return ok ? 0 : 1;

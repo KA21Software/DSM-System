@@ -4,6 +4,7 @@ FROM ubuntu:20.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+# Compilador y herramientas para probar la red entre los contenedores.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         make \
@@ -15,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         tcpdump \
     && rm -rf /var/lib/apt/lists/*
 
+# Copia el proyecto y borra compilados del anfitrión para recompilar dentro del contenedor.
 WORKDIR /DSM-System
 COPY . .
 RUN make clean

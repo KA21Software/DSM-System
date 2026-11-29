@@ -1,3 +1,5 @@
+// Pruebas del Pager contra un "home" falso: fallos de lectura y escritura, fallos simultáneos de
+// varios hilos, FETCH, INVALIDATE y errores.
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -14,15 +16,13 @@
 static int g_failed = 0;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); g_failed++; } } while (0)
 
-// node_id 1 "owns" every page this test touches (it is the home for any page_id >= P, with
-// P = pages_per_node from the default Config). Keeping all test pages away from node 0's own
-// range means every fault genuinely has to cross send_page_request()/Network, with no risk of
-// accidentally depending on a local fast path pager.cpp does not implement (see pager.h).
+// El node_id 1 es "dueño" de todas las páginas que toca la prueba. Al mantenerlas fuera del
+// rango del nodo 0, cada fallo tiene que pasar de verdad por send_page_request() y la red.
 struct FakeHome {
     Network net;
     std::atomic<int> requests_seen{0};
     std::mutex mu;
-    bool reply = true;      // false: silently drop the PAGE_REQUEST, to exercise the timeout
+    bool reply = true;  // false: ignora el PAGE_REQUEST para probar el timeout
     bool grant_write = false;
     uint32_t next_version = 1;
 
@@ -38,7 +38,7 @@ struct FakeHome {
             resp.page_id = h.page_id;
             resp.page_version = next_version++;
             resp.flags = grant_write ? F_GRANT_M : 0;
-            std::vector<uint8_t> data(4096, grant_write ? 0x4D : 0x53);  // 'M' or 'S', just a marker
+            std::vector<uint8_t> data(4096, grant_write ? 0x4D : 0x53);  // 'M' o 'S', solo una marca
             net.send(conn, resp, data.data(), data.size());
         });
         int rc = net.listen(0);
@@ -48,11 +48,11 @@ struct FakeHome {
 };
 
 int main() {
-    Config cfg;  // defaults: 8 nodes, 1 MiB each, 4096-byte pages -> 256 pages/node
+    Config cfg;  // por defecto: 8 nodos de 1 MiB, páginas de 4096 -> 256 páginas por nodo
     Memory mem;
     CHECK(mem.init(cfg) == DSM_OK);
-    const page_id_t remote_page = mem.first_page_of(1);        // home is node 1, not us
-    const page_id_t remote_page2 = mem.first_page_of(1) + 1;   // a second, independent page
+    const page_id_t remote_page = mem.first_page_of(1);  // su home es el nodo 1
+    const page_id_t remote_page2 = mem.first_page_of(1) + 1;  // otra página independiente
 
     FakeHome home;
     CHECK(home.start() == DSM_OK);
@@ -79,21 +79,20 @@ int main() {
                             pager.on_error(c, h, p);
                         });
     CHECK(pager.start() == DSM_OK);
-    CHECK(pager.start() == DSM_EINVAL);  // only one Pager may install the SIGSEGV handler
+    CHECK(pager.start() == DSM_EINVAL);  // solo un Pager puede instalar el manejador de SIGSEGV
 
-    // A plain read: the fault blocks this very thread inside the handler until the fake
-    // home's PAGE_DATA arrives and installs the page, then the instruction just retries.
+    // Lectura simple: el fallo bloquea a este mismo hilo dentro del manejador hasta que llega el
+    // PAGE_DATA e instala la página; luego la instrucción se reintenta.
     volatile char v = *reinterpret_cast<volatile char*>(mem.user_addr(remote_page));
     CHECK(v == 0x53);
     CHECK(mem.entry(remote_page).state == S);
     CHECK(home.requests_seen.load() == 1);
 
-    // Re-reading the same byte must not fault again (state is already S) or send a second
-    // PAGE_REQUEST.
+    // Releer no debe fallar otra vez (el estado ya es S) ni enviar un segundo PAGE_REQUEST.
     v = *reinterpret_cast<volatile char*>(mem.user_addr(remote_page));
     CHECK(home.requests_seen.load() == 1);
 
-    // A write fault on an S page asks for an upgrade; the fake home grants M this time.
+    // Un fallo de escritura sobre una página en S pide el upgrade; el home falso concede M.
     {
         std::lock_guard<std::mutex> lk(home.mu);
         home.grant_write = true;
@@ -102,8 +101,8 @@ int main() {
     CHECK(mem.entry(remote_page).state == M);
     CHECK(home.requests_seen.load() == 2);
 
-    // Two local threads faulting on the SAME unresolved page at once must result in exactly
-    // one PAGE_REQUEST (design section 4.4: no duplicate requests for the same page).
+    // Dos hilos que fallan a la vez sobre la MISMA página deben producir un solo PAGE_REQUEST
+    // (sección 4.4).
     home.requests_seen = 0;
     std::atomic<int> done{0};
     auto touch = [&] {
@@ -117,8 +116,8 @@ int main() {
     CHECK(done.load() == 2);
     CHECK(home.requests_seen.load() == 1);
 
-    // FETCH: the fake home asks back for a page we hold in M. We must reply FETCH_REPLY with
-    // the current bytes and drop to S.
+    // FETCH: el home pide de vuelta una página que tenemos en M. Hay que contestar FETCH_REPLY con
+    // los bytes actuales y bajar a S.
     {
         std::atomic<bool> got_fetch_reply{false};
         Header seen{};
@@ -132,7 +131,7 @@ int main() {
                                   got_fetch_reply = true;
                               });
 
-        // remote_page is in M from the write fault above; now pretend the home needs it back.
+        // remote_page quedó en M por la escritura anterior; se finge que el home la necesita.
         auto home_to_me = home.net.connect_to("127.0.0.1", my_net.listening_port(), 1000);
         CHECK(home_to_me != nullptr);
         Header fetch;
@@ -151,7 +150,7 @@ int main() {
         CHECK(seen.page_id == remote_page && seen_payload.size() == 4096 && seen_payload[0] == 'x');
     }
 
-    // INVALIDATE on an S copy must drop it to I and answer INVALIDATE_ACK.
+    // INVALIDATE sobre una copia en S debe dejarla en I y contestar INVALIDATE_ACK.
     {
         std::atomic<bool> got_ack{false};
         home.net.set_handler(msg_class(INVALIDATE_ACK), [&](const std::shared_ptr<Connection>&, const Header& h,
@@ -174,17 +173,15 @@ int main() {
         CHECK(mem.entry(remote_page).state == I);
     }
 
-    // `pager` and `mem` are done for: stop/unmap them before forking below. Otherwise the
-    // child would inherit g_pager still pointing at this process's `pager` (so the wrong
-    // Memory/Network would run the handler), and mem's mapping at base_address would still
-    // occupy that address in the child, making child_mem.init()'s MAP_FIXED_NOREPLACE fail.
+    // Se detienen y desmapean `pager` y `mem` antes del fork. Si no, el hijo heredaría g_pager
+    // apuntando al de este proceso, y el mapeo en base_address seguiría ocupado, así que
+    // child_mem.init() fallaría por MAP_FIXED_NOREPLACE.
     pager.stop();
     mem.shutdown();
 
-    // A fault that never gets an answer (no route to the home at all, here) must resolve
-    // with DSM_ETIMEOUT and abort() — the documented behaviour for an unresolved fault
-    // (pager.cpp's handle_segv). Run in a forked child, since aborting would otherwise end
-    // this whole test; it gets its own fresh Pager/Memory pair, started only after the fork.
+    // Un fallo que nunca recibe respuesta (aquí no hay ruta al home) debe terminar en
+    // DSM_ETIMEOUT y abort(). Se hace en un hijo creado con fork, porque abort() mataría toda la
+    // prueba; el hijo crea su propio Pager y Memory después del fork.
     pid_t pid = fork();
     if (pid == 0) {
         Config child_cfg;
@@ -193,21 +190,21 @@ int main() {
         Network child_net;
         if (child_net.listen(0) != DSM_OK || child_net.start() != DSM_OK) _exit(2);
         Pager child_pager(child_mem, child_net);
-        child_pager.set_request_timeout_ms(200);  // short: this test should not hang
-        child_pager.set_home_lookup([](node_id_t, std::string&, uint16_t&) { return false; });  // no route at all
+        child_pager.set_request_timeout_ms(200);  // corto: la prueba no debe colgarse
+        child_pager.set_home_lookup([](node_id_t, std::string&, uint16_t&) { return false; });  // sin ruta
         if (child_pager.start() != DSM_OK) _exit(2);
 
         page_id_t p = child_mem.first_page_of(1);
-        volatile char c = *reinterpret_cast<volatile char*>(child_mem.user_addr(p));  // must abort()
+        volatile char c = *reinterpret_cast<volatile char*>(child_mem.user_addr(p));  // debe hacer abort()
         (void)c;
-        _exit(0);  // unreachable if the fault is handled as designed
+        _exit(0);  // inalcanzable si funciona como se diseñó
     }
     int status = 0;
     waitpid(pid, &status, 0);
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
 
-    // An out-of-range access (outside the reserved space entirely) must still behave like a
-    // normal segfault: the default handler kills the process with SIGSEGV, not SIGABRT.
+    // Un acceso fuera del espacio reservado debe seguir siendo un segfault normal: el proceso muere
+    // con SIGSEGV y no con SIGABRT.
     pid = fork();
     if (pid == 0) {
         Config child_cfg;
@@ -218,7 +215,7 @@ int main() {
         Pager child_pager(child_mem, child_net);
         if (child_pager.start() != DSM_OK) _exit(2);
 
-        volatile char* bogus = reinterpret_cast<volatile char*>(0x123000);  // never inside our range
+        volatile char* bogus = reinterpret_cast<volatile char*>(0x123000);  // nunca está dentro de nuestro rango
         volatile char c = *bogus;
         (void)c;
         _exit(0);
