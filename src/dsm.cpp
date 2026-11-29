@@ -27,8 +27,8 @@
 
 namespace {
 
-// Everything one node owns. Lives from dsm_init to dsm_shutdown; the members are declared
-// in the order they must be torn down in reverse (threads first, memory last).
+// Todo lo que posee un nodo, de dsm_init a dsm_shutdown. Se desmonta en orden inverso: primero
+// los hilos y al final la memoria, para que ningún hilo toque memoria ya liberada.
 struct Node {
     Config cfg;
     Memory mem;
@@ -60,8 +60,8 @@ struct Node {
 };
 
 std::unique_ptr<Node> g_node;
-std::mutex g_lock;
-thread_local int t_last_error = DSM_OK;
+std::mutex g_lock;  // protege g_node ante init/shutdown simultáneos
+thread_local int t_last_error = DSM_OK;  // thread_local: cada hilo tiene su propio "errno" del DSM
 
 int fail(int code) {
     t_last_error = code;
@@ -73,19 +73,20 @@ void* fail_ptr(int code) {
     return nullptr;
 }
 
+// Detiene los hilos (join espera a que cada uno termine) y libera los recursos.
 void teardown(Node& n) {
     n.web.stop();
     n.query.stop_console();
     n.maint_running = false;
     if (n.maint.joinable()) n.maint.join();
-    n.pager.stop();  // restores the previous SIGSEGV action first
+    n.pager.stop();  // primero restaura la acción anterior de SIGSEGV
     n.data_net.stop();
     n.membership.stop();
     n.mem.shutdown();
 }
 
-// Periodic work that has no thread of its own: give up directory transitions whose node
-// stopped answering. 250 ms keeps the delay well under request_timeout_ms.
+// Trabajo periódico sin hilo propio: abandonar transiciones del directorio cuyo nodo dejó de
+// responder. 250 ms deja el retraso muy por debajo de request_timeout_ms.
 void maintenance_loop(Node* n) {
     uint32_t limit = n->cfg.request_timeout_ms * 3 / 4;
     while (n->maint_running.load()) {
@@ -100,8 +101,8 @@ bool console_wanted() {
     return isatty(STDIN_FILENO);
 }
 
-// Class handlers of the control channel (design table 6.2). A reply goes to whoever is
-// waiting in ControlPlane::call(); a request goes to the module that serves it.
+// Manejadores por clase del canal de control (tabla 6.2). Una respuesta va a quien espera en
+// ControlPlane::call(); una petición va al módulo que la atiende.
 void wire_control(Node& n) {
     Network& net = n.membership.ctrl_net();
     net.set_handler(0x2, [&n](const std::shared_ptr<Connection>& c, const Header& h, const uint8_t* p) {
@@ -128,8 +129,8 @@ void wire_control(Node& n) {
                                  [&n](const uint8_t* d, size_t len, uint16_t count) { n.names.import_all(d, len, count); });
     n.membership.set_down_handler([&n](node_id_t node, bool left) {
         LOG_INFO("node %u %s: cleaning up", node, left ? "left" : "died");
-        // A node that left cleanly may still have replies in flight (the final barrier's
-        // release, for one): call() notices on its own, after a grace period, if none comes.
+        // Un nodo que salió limpio puede tener respuestas en vuelo (por ejemplo, la liberación de la
+        // barrera final): call() lo detecta solo, tras un plazo de gracia, si no llega ninguna.
         if (!left) n.cp.fail_pending_for(node);
         n.pager.on_node_down(node);
         n.directory.on_node_down(node);
@@ -139,6 +140,8 @@ void wire_control(Node& n) {
 
 }  // namespace
 
+// Orden de arranque: configuración, memoria, unirse al clúster, red de datos, directorio,
+// pager (señales) y por último los hilos auxiliares.
 int dsm_init(const char* conf_path) {
     std::lock_guard<std::mutex> lk(g_lock);
     if (g_node) return fail(DSM_EINVAL);
@@ -160,7 +163,7 @@ int dsm_init(const char* conf_path) {
     if (rc != DSM_OK) return fail(rc);
 
     wire_control(n);
-    rc = n.membership.join();  // picks the slot, so it must precede the data port
+    rc = n.membership.join();  // elige el slot, así que va antes del puerto de datos
     if (rc != DSM_OK) {
         n.membership.stop();
         n.mem.shutdown();
@@ -180,8 +183,8 @@ int dsm_init(const char* conf_path) {
     n.directory.init(n.id);
     n.alloc.init(n.id);
 
-    // Network keeps one handler per message class. Class 1 mixes the requester side (pager)
-    // and the home side (directory), so this one dispatches on the type.
+    // Network guarda un manejador por clase. La clase 1 mezcla el lado solicitante (pager) y el
+    // lado home (directorio), así que aquí se reparte según el tipo.
     n.data_net.set_handler(msg_class(PAGE_REQUEST),
         [&n](const std::shared_ptr<Connection>& c, const Header& h, const uint8_t* p) {
             if (h.type == PAGE_REQUEST || h.type == FETCH_REPLY || h.type == INVALIDATE_ACK) n.directory.on_message(c, h, p);
@@ -214,6 +217,7 @@ int dsm_init(const char* conf_path) {
         return fail(rc);
     }
 
+    // Hilo de mantenimiento en segundo plano.
     n.maint_running = true;
     n.maint = std::thread(maintenance_loop, &n);
     if (n.cfg.web_enabled) n.web.start(ports.web);
@@ -221,7 +225,7 @@ int dsm_init(const char* conf_path) {
         n.query.start_console([] {
             dsm_shutdown();
             fflush(stdout);
-            _exit(0);  // the application's own threads may still be running
+            _exit(0);  // pueden seguir vivos hilos de la aplicación: _exit no ejecuta destructores
         });
     }
 
@@ -232,6 +236,7 @@ int dsm_init(const char* conf_path) {
 
 int dsm_shutdown(void) {
     std::unique_ptr<Node> node;
+    // Se saca g_node bajo el lock y se destruye fuera de él, para no esperar hilos con lock tomado.
     {
         std::lock_guard<std::mutex> lk(g_lock);
         if (!g_node) return DSM_OK;
@@ -286,8 +291,8 @@ void* dsm_alloc_named(const char* name, size_t size) {
         return n.mem.user_addr(found.first_page);
     }
 
-    // Not there yet. Allocate first, register second: if another node registered the same
-    // name in between, the coordinator says so and this block is given back.
+    // Aún no existe. Primero se reserva y luego se registra: si otro nodo registró el mismo nombre
+    // entre medio (condición de carrera), el coordinador lo dice y este bloque se devuelve.
     uint32_t alloc_id = 0;
     int64_t page = n.alloc.allocate(size, name, &alloc_id);
     if (page < 0) return fail_ptr(static_cast<int>(page));
@@ -302,7 +307,7 @@ void* dsm_alloc_named(const char* name, size_t size) {
     if (rc == DSM_OK) return n.mem.user_addr(static_cast<page_id_t>(page));
 
     uint32_t freed_id;
-    n.alloc.release(static_cast<page_id_t>(page), freed_id);  // lost the race (or no coordinator)
+    n.alloc.release(static_cast<page_id_t>(page), freed_id);  // perdimos la carrera (o no hay coordinador)
     if (rc == DSM_EEXIST && e.size_bytes == size) return n.mem.user_addr(e.first_page);
     return fail_ptr(rc);
 }

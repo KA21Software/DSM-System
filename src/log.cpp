@@ -8,7 +8,7 @@
 #include <mutex>
 
 namespace {
-std::mutex g_mu;
+std::mutex g_mu;  // protege el archivo y el nivel entre hilos
 FILE* g_file = nullptr;
 LogLevel g_level = LOG_LVL_INFO;
 const char* const kNames[] = {"ERROR", "WARN", "INFO", "DEBUG"};
@@ -25,10 +25,10 @@ bool log_init(const std::string& dir, const std::string& level, const std::strin
         if (level == kNames[i]) lvl = i;
     if (lvl < 0) return false;
 
-    mkdir(dir.c_str(), 0755);  // already existing is fine; fopen reports real failures
+    mkdir(dir.c_str(), 0755);  // si ya existe no importa; fopen reporta los fallos reales
     FILE* f = fopen((dir + "/node-" + tag + ".log").c_str(), "a");
     if (!f) return false;
-    setvbuf(f, nullptr, _IOLBF, 0);  // line-buffered so a crash loses nothing useful
+    setvbuf(f, nullptr, _IOLBF, 0);  // buffer por línea: si el programa se cae no se pierde lo útil
 
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_file) fclose(g_file);
@@ -55,6 +55,7 @@ void log_write(LogLevel lvl, const char* fmt, ...) {
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
 
+    // El mensaje se arma fuera del lock y solo la escritura es sección crítica.
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_file || lvl > g_level) return;
     fprintf(g_file, "%lld [%s] %s\n", now_ms(), kNames[lvl], msg);

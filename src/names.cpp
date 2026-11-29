@@ -6,6 +6,7 @@
 
 #include "log.h"
 
+// Serialización campo por campo de una entrada de nombre.
 void write_name_entry(ByteWriter& w, const NameEntry& e) {
     w.bytes(e.name, sizeof e.name);
     w.u32(e.alloc_id);
@@ -65,7 +66,7 @@ void Names::import_all(const uint8_t* data, size_t len, uint16_t count) {
     }
 }
 
-// Coordinator only: tells every other node about a change (op 0 = add, 1 = remove).
+// Solo el coordinador: avisa a los demás de un cambio (op 0 = agregar, 1 = quitar).
 void Names::announce(uint8_t op, const NameEntry& e) {
     std::vector<uint8_t> payload;
     ByteWriter w(payload);
@@ -76,6 +77,7 @@ void Names::announce(uint8_t op, const NameEntry& e) {
     cp_.broadcast(h, payload.data(), payload.size(), false);
 }
 
+// Registrar es pedírselo al coordinador; si cambió mientras tanto se reintenta.
 int Names::register_name(NameEntry& e) {
     for (int attempt = 0; attempt < 3; attempt++) {
         node_id_t coord = ms_.coordinator_id();
@@ -101,7 +103,7 @@ int Names::register_name(NameEntry& e) {
             return DSM_EEXIST;
         }
         if (rc != DSM_ENODEDOWN) return rc;
-        usleep(200 * 1000);  // the coordinator changed under us: look again
+        usleep(200 * 1000);  // cambió el coordinador: volver a mirar
     }
     return DSM_ENODEDOWN;
 }
@@ -137,7 +139,7 @@ int Names::remove_by_alloc(uint32_t alloc_id) {
                 found = true;
             }
     }
-    if (!found) return DSM_OK;  // it never had a name
+    if (!found) return DSM_OK;  // nunca tuvo nombre
     node_id_t coord = ms_.coordinator_id();
     if (coord == NODE_NONE) return DSM_ENODEDOWN;
     std::vector<uint8_t> payload;
@@ -170,8 +172,8 @@ void Names::on_message(const std::shared_ptr<Connection>& conn, const Header& h,
         return;
     }
 
-    // The rest is coordinator work. A node that is not (or no longer) the coordinator says so
-    // and the caller looks again.
+    // El resto es trabajo del coordinador. Un nodo que no lo es (o ya no) lo dice y el que llama
+    // vuelve a buscarlo.
     if (!ms_.is_coordinator()) {
         cp_.reply(conn, h, h.type == NAME_LOOKUP ? NAME_REPLY : NAME_REPLY, DSM_ENODEDOWN);
         return;
@@ -196,6 +198,8 @@ void Names::on_message(const std::shared_ptr<Connection>& conn, const Header& h,
         std::vector<uint8_t> out;
         ByteWriter w(out);
         bool exists, full = false;
+        // Sección crítica: revisar y registrar bajo el mismo lock evita que dos nodos registren el
+        // mismo nombre (condición de carrera "check-then-act"). Las respuestas se envían ya sin lock.
         {
             std::lock_guard<std::mutex> lk(lock_);
             auto it = table_.find(e.name);

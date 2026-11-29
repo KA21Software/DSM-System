@@ -13,10 +13,11 @@
 
 namespace {
 
-constexpr uint64_t kUserSpaceLimit = 0x7FFFFFFFFFFFULL;  // top of x86-64 user space
+constexpr uint64_t kUserSpaceLimit = 0x7FFFFFFFFFFFULL;  // tope del espacio de usuario en x86-64
 
 using Setter = std::function<bool(Config&, const std::string&, std::string&)>;
 
+// Quita espacios al inicio y al final.
 std::string trim(const std::string& s) {
     size_t b = 0, e = s.size();
     while (b < e && isspace(static_cast<unsigned char>(s[b]))) b++;
@@ -24,8 +25,8 @@ std::string trim(const std::string& s) {
     return s.substr(b, e - b);
 }
 
-// A '#' starts a comment at the line start or after whitespace (the sample file has
-// trailing comments such as "port_base = 50000 # ...").
+// '#' inicia un comentario al principio de la línea o después de un espacio (el archivo de
+// ejemplo tiene comentarios al final, como "port_base = 50000 # ...").
 std::string strip_comment(const std::string& s) {
     for (size_t i = 0; i < s.size(); i++)
         if (s[i] == '#' && (i == 0 || isspace(static_cast<unsigned char>(s[i - 1]))))
@@ -33,7 +34,7 @@ std::string strip_comment(const std::string& s) {
     return s;
 }
 
-// Plain decimal, or hex when `hex_ok` and prefixed with 0x; optional K/M/G suffix.
+// Decimal, o hexadecimal si `hex_ok` y empieza con 0x; sufijo opcional K/M/G.
 bool parse_u64(const std::string& v, bool suffix_ok, bool hex_ok, uint64_t& out,
                std::string& why) {
     if (v.empty()) { why = "empty value"; return false; }
@@ -69,6 +70,7 @@ bool in_range(uint64_t n, uint64_t lo, uint64_t hi, std::string& why) {
     return false;
 }
 
+// Fábricas de "setters": devuelven una lambda que valida el rango y guarda el campo.
 Setter u32_setter(uint32_t Config::*field, uint64_t lo, uint64_t hi, bool suffix = false) {
     return [=](Config& c, const std::string& v, std::string& why) {
         uint64_t n;
@@ -143,7 +145,7 @@ bool set_web(Config& c, const std::string& v, std::string& why) {
     return true;
 }
 
-// "section.key" -> setter. Anything not listed here is an unknown parameter.
+// "seccion.clave" -> setter. Lo que no esté aquí es un parámetro desconocido.
 const std::map<std::string, Setter>& setters() {
     static const std::map<std::string, Setter> t = {
         {"cluster.name", set_name},
@@ -175,8 +177,8 @@ std::string where(const std::string& path, int line) {
     return line > 0 ? path + ":" + std::to_string(line) + ": " : path + ": ";
 }
 
-// Cross-parameter rules of section 8.3. `lines` maps "section.key" to its line so the
-// message can point at the offending parameter (0 when it came from a default).
+// Reglas entre parámetros de la sección 8.3. `lines` asocia "seccion.clave" con su línea para
+// que el mensaje señale el parámetro culpable (0 si venía por defecto).
 bool validate(const Config& c, const std::string& path, const std::map<std::string, int>& lines,
               std::string& err) {
     auto line_of = [&](const char* key) {
@@ -188,6 +190,7 @@ bool validate(const Config& c, const std::string& path, const std::map<std::stri
         return false;
     };
 
+    // El tamaño de página debe ser múltiplo del de la MMU: mprotect solo protege páginas completas.
     long sys_page = sysconf(_SC_PAGESIZE);
     if (sys_page <= 0 || c.page_size % static_cast<uint32_t>(sys_page) != 0)
         return fail("memory.page_size", "must be a multiple of the system page size (" +
@@ -196,7 +199,7 @@ bool validate(const Config& c, const std::string& path, const std::map<std::stri
         return fail("memory.node_memory", "must be a multiple of page_size");
     if (c.base_address % c.page_size != 0)
         return fail("memory.base_address", "must be aligned to page_size");
-    // base < limit first, so the sum below cannot overflow (max_nodes * node_memory <= 64 GiB).
+    // primero base < límite, así la suma no puede desbordar (max_nodes * node_memory <= 64 GiB).
     if (c.base_address >= kUserSpaceLimit ||
         c.base_address + static_cast<uint64_t>(c.max_nodes) * c.node_memory >= kUserSpaceLimit)
         return fail("memory.base_address",
@@ -210,6 +213,7 @@ bool validate(const Config& c, const std::string& path, const std::map<std::stri
 
 }  // namespace
 
+// Parser INI: secciones [x], líneas clave = valor y comentarios.
 int config_load(const std::string& path, Config& out, std::string& err) {
     std::ifstream in(path);
     if (!in) {
@@ -251,7 +255,7 @@ int config_load(const std::string& path, Config& out, std::string& err) {
 }
 
 uint32_t config_hash(const Config& c) {
-    // FNV-1a over the fields in big-endian, so the value is the same on any machine.
+    // FNV-1a sobre los campos en big-endian: el valor es igual en cualquier máquina.
     uint32_t h = 2166136261u;
     auto feed = [&h](uint64_t v, int bytes) {
         for (int i = bytes - 1; i >= 0; i--) {

@@ -13,6 +13,7 @@
 
 namespace {
 
+// Escapa <, > y & para que el texto no se interprete como HTML.
 std::string html_escape(const std::string& s) {
     std::string o;
     for (char c : s) {
@@ -39,6 +40,7 @@ const Route kRoutes[] = {{"/", "nodes", "Nodos"},
 
 }  // namespace
 
+// socket -> bind -> listen, y un hilo propio que acepta clientes.
 bool Web::start(uint16_t port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
@@ -67,13 +69,14 @@ void Web::stop() {
     listen_fd_ = -1;
 }
 
+// poll con timeout para revisar running_ periódicamente y poder terminar el hilo.
 void Web::loop() {
     while (running_.load()) {
         pollfd p{listen_fd_, POLLIN, 0};
         if (poll(&p, 1, 200) <= 0) continue;
         int fd = accept(listen_fd_, nullptr, nullptr);
         if (fd < 0) continue;
-        timeval tv{2, 0};  // a silent client must not hold the only web thread
+        timeval tv{2, 0};  // un cliente callado no debe acaparar el único hilo web
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         serve(fd);
         close(fd);

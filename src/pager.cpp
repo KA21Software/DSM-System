@@ -1,5 +1,5 @@
 #ifndef _GNU_SOURCE
-#define _GNU_SOURCE  // REG_ERR (ucontext_t.uc_mcontext.gregs) is a glibc/x86-64 extension
+#define _GNU_SOURCE  // REG_ERR (ucontext_t.uc_mcontext.gregs) es extensión de glibc/x86-64
 #endif
 
 #include "pager.h"
@@ -16,11 +16,13 @@
 
 namespace {
 
-// sigaction() is process-wide, and the handler is a plain C function with no `this`: it
-// reaches the one active Pager through this pointer instead. Set/cleared by start()/stop(),
-// always before the handler could possibly be invoked (see the ordering notes there).
+// sigaction() es por proceso y el manejador de señales es una función C sin `this`: llega al
+// único Pager activo por este puntero atómico. Lo fijan/borran start()/stop(), siempre antes de
+// que el manejador pueda ejecutarse.
 std::atomic<Pager*> g_pager{nullptr};
 
+// Punto de entrada de la señal SIGSEGV. El kernel interrumpe al hilo que accedió a memoria sin
+// permiso y ejecuta esta función en ese mismo hilo.
 void segv_trampoline(int sig, siginfo_t* info, void* ucontext) {
     Pager* p = g_pager.load();
     if (p) p->handle_segv(sig, info, ucontext);
@@ -48,10 +50,15 @@ Pager::Pager(Memory& mem, Network& data_net) : mem_(mem), data_net_(data_net) {}
 
 Pager::~Pager() { stop(); }
 
+// Instala el manejador de SIGSEGV, crea los semáforos y arranca el hilo pager.
+// Un semáforo es un contador: sem_post lo incrementa (avisa) y sem_wait lo decrementa,
+// durmiendo al hilo si está en cero. Se usan en vez de mutex/variables de condición porque
+// sem_post y sem_wait sí se pueden usar desde un manejador de señales (en la práctica).
 int Pager::start() {
     Pager* expected = nullptr;
     if (!g_pager.compare_exchange_strong(expected, this)) return DSM_EINVAL;
 
+    // Un semáforo por ranura (el hilo que falló espera ahí a que se resuelva su página)...
     for (int i = 0; i < kQueueSize; i++) {
         faults_[i].in_use.store(0);
         dispatched_[i].store(0);
@@ -63,6 +70,8 @@ int Pager::start() {
             return DSM_EINVAL;
         }
     }
+    // ...y uno global para despertar al hilo pager cuando hay un fallo nuevo. El 0 del segundo
+    // argumento indica que el semáforo es entre hilos de un proceso; el tercero es su valor inicial.
     if (sem_init(&pager_sem_, 0, 0) != 0) {
         LOG_ERROR("sem_init(pager_sem_) failed: %s", strerror(errno));
         for (int i = 0; i < kQueueSize; i++) sem_destroy(&faults_[i].done);
@@ -70,6 +79,7 @@ int Pager::start() {
         return DSM_EINVAL;
     }
 
+    // SA_SIGINFO entrega la dirección que falló y el contexto del procesador al manejador.
     struct sigaction sa{};
     sa.sa_flags = SA_SIGINFO;
     sa.sa_sigaction = &segv_trampoline;
@@ -89,22 +99,25 @@ int Pager::start() {
 }
 
 void Pager::stop() {
-    if (g_pager.load() != this) return;  // never started, or already stopped
+    if (g_pager.load() != this) return;  // nunca arrancó o ya se detuvo
 
-    sigaction(SIGSEGV, &prev_sigaction_, nullptr);
-    g_pager.store(nullptr);  // no fault reaching segv_trampoline can find us from here on
+    sigaction(SIGSEGV, &prev_sigaction_, nullptr);  // restaura la acción anterior
+    g_pager.store(nullptr);  // desde aquí ningún fallo puede encontrarnos
 
     running_ = false;
-    if (thread_.joinable()) thread_.join();
+    if (thread_.joinable()) thread_.join();  // espera a que el hilo pager termine
 
     sem_destroy(&pager_sem_);
     for (int i = 0; i < kQueueSize; i++) sem_destroy(&faults_[i].done);
 }
 
-// ---- Async-signal-safe section: handle_segv and acquire_fault_slot only. Nothing here may
-// call malloc/new, printf/cout, pthread_mutex_lock, or any std:: container that allocates.
+// ---- Sección async-signal-safe: solo handle_segv y acquire_fault_slot. Una señal puede
+// interrumpir al hilo en cualquier punto (incluso dentro de malloc con su lock tomado), así que
+// aquí no se puede usar malloc/new, printf/cout, mutex ni contenedores std:: que reserven.
 
 int Pager::acquire_fault_slot() {
+    // Compare-and-swap: operación atómica que toma la ranura solo si está libre. Permite que
+    // varios hilos compitan sin locks.
     for (int i = 0; i < kQueueSize; i++) {
         uint8_t expected = 0;
         if (faults_[i].in_use.compare_exchange_strong(expected, 1)) return i;
@@ -114,8 +127,8 @@ int Pager::acquire_fault_slot() {
 
 void Pager::handle_segv(int sig, siginfo_t* info, void* ucontext) {
     if (!mem_.contains(info->si_addr)) {
-        // Outside our reserved range: a real bug in the application, not a page we manage.
-        // Restore the default action and re-raise so the normal segfault handling applies.
+        // Fuera de nuestro rango: es un error real de la aplicación. Se restaura la acción por defecto
+        // y se relanza la señal para que ocurra el segfault normal.
         struct sigaction def{};
         def.sa_handler = SIG_DFL;
         sigemptyset(&def.sa_mask);
@@ -126,12 +139,12 @@ void Pager::handle_segv(int sig, siginfo_t* info, void* ucontext) {
 
     page_id_t page = mem_.page_of(info->si_addr);
     ucontext_t* uc = static_cast<ucontext_t*>(ucontext);
-    bool is_write = (uc->uc_mcontext.gregs[REG_ERR] & 0x2) != 0;  // bit 1 of the error code
+    bool is_write = (uc->uc_mcontext.gregs[REG_ERR] & 0x2) != 0;  // bit 1 del código de error: 1 = escritura
 
     int slot = acquire_fault_slot();
     if (slot < 0) {
-        // The preallocated queue (64 slots) is exhausted. Recovering would need a bigger
-        // queue, which needs malloc: not an option here. Documented limit, see design 5.4.
+        // Se agotó la cola preasignada (64 ranuras). Agrandarla requeriría malloc, que aquí no se
+        // permite. Límite documentado (diseño 5.4). write() es async-signal-safe; printf no.
         const char msg[] = "pager: fault queue full, aborting\n";
         write(STDERR_FILENO, msg, sizeof msg - 1);
         abort();
@@ -144,17 +157,19 @@ void Pager::handle_segv(int sig, siginfo_t* info, void* ucontext) {
     fs.tid = static_cast<int32_t>(syscall(SYS_gettid));
     fs.result = 0;
 
+    // El hilo despierta al pager (sem_post) y se duerme hasta que la página esté lista
+    // (sem_wait). Si otra señal lo interrumpe (EINTR), vuelve a esperar.
     sem_post(&pager_sem_);
     while (sem_wait(&fs.done) != 0 && errno == EINTR) {}
 
-    // Read fs.result before releasing the slot: sem_wait's return establishes a
-    // happens-before with the pager/listener thread's write to it, but only up to here.
+    // Leer fs.result antes de soltar la ranura: el retorno de sem_wait garantiza (happens-before)
+    // que se ve lo que escribió el hilo pager/listener, pero solo mientras la ranura sea nuestra.
     int16_t result = fs.result;
     dispatched_[slot].store(0);
     fs.in_use.store(0);
 
     if (result != 0) {
-        // Fixed strings only: nothing but write() is allowed here.
+        // Solo textos fijos: aquí nada más se permite write().
         const char generic[] = "pager: fault could not be resolved, aborting\n";
         const char down[] = "pager: DSM_ENODEDOWN: the node that holds this page is gone, aborting\n";
         const char notalloc[] = "pager: DSM_ENOTALLOC: access to a page that is not allocated, aborting\n";
@@ -165,22 +180,23 @@ void Pager::handle_segv(int sig, siginfo_t* info, void* ucontext) {
         else write(STDERR_FILENO, generic, sizeof generic - 1);
         abort();
     }
-    // Returning retries the faulting instruction, which now has the right permission.
+    // Al retornar se reintenta la instrucción que falló, que ahora sí tiene el permiso.
 }
 
-// ---- Everything below runs on the pager thread or the Network listener thread: ordinary
-// mutexes and std:: containers are fine here.
+// ---- Todo lo siguiente corre en el hilo pager o en el listener de red: aquí los mutex y
+// contenedores std:: normales están permitidos.
 
+// Hilo consumidor: duerme en el semáforo hasta que un fallo (productor) lo despierte.
 void Pager::pager_thread_loop() {
     while (running_.load()) {
         timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 100'000'000;  // 100 ms slices: bounds how long stop() takes to notice
+        ts.tv_nsec += 100'000'000;  // rebanadas de 100 ms: limitan cuánto tarda en notar stop()
         if (ts.tv_nsec >= 1'000'000'000) {
             ts.tv_sec++;
             ts.tv_nsec -= 1'000'000'000;
         }
-        sem_timedwait(&pager_sem_, &ts);  // either a fresh fault or just a tick; either way, scan
+        sem_timedwait(&pager_sem_, &ts);  // un fallo nuevo o solo el tic; en ambos casos se revisa
 
         for (int i = 0; i < kQueueSize; i++) {
             uint8_t expected = 0;
@@ -194,6 +210,7 @@ void Pager::pager_thread_loop() {
     }
 }
 
+// Decide qué hacer con un fallo: resolverlo ya, esperar una petición en curso o pedir la página.
 void Pager::handle_fault(int slot_idx) {
     FaultSlot& fs = faults_[slot_idx];
     page_id_t page = fs.page_id;
@@ -210,31 +227,30 @@ void Pager::handle_fault(int slot_idx) {
             resolve_slot(slot_idx, DSM_OK);
             return;
         }
-        if (entry.flags & PG_LOST) {  // its home died: there is nobody to ask
+        if (entry.flags & PG_LOST) {  // su home murió: no hay a quién preguntar
             resolve_slot(slot_idx, DSM_ENODEDOWN);
             return;
         }
 
+        // Encadena este hilo en la lista de esperadores de la página.
         fs.next_waiter = entry.waiters_head;
         entry.waiters_head = static_cast<uint16_t>(slot_idx);
 
         if (!is_transitional(entry.state)) {
-            // One request per node per page, no matter how many local threads fault on it
-            // (design section 4.4): only the first waiter for a fresh I or S state sends.
+            // Una petición por página por nodo, aunque fallen muchos hilos locales (sección 4.4): solo el
+            // primer esperador de un estado I o S envía.
             entry.state = (access == ACC_WRITE) ? (entry.state == S ? SM_P : IM_P) : IS_P;
             home = mem_.home_of(page);
             must_send = true;
         }
     }
 
-    // Sent outside the lock: connecting to the home can block for a while (connect_to()'s
-    // timeout), and nothing about that wait should hold up unrelated pages in the same
-    // lock stripe (design's "no network waits while holding a lock" applies to replies, but
-    // minimising hold time is good practice regardless).
+    // Se envía fuera del lock: conectar con el home puede bloquear un rato y esa espera no debe
+    // frenar a otras páginas que comparten el mismo mutex. Nunca esperar la red con un lock tomado.
     if (must_send && !send_page_request(home, page, access)) fail_page(page, DSM_ENODEDOWN);
 }
 
-// The request never left this node (no route to the home): wake everyone waiting on the page.
+// La petición nunca salió de este nodo (no hay ruta al home): despertar a todos los que esperan.
 void Pager::fail_page(page_id_t page, int status) {
     std::lock_guard<std::mutex> lk(mem_.page_lock(page));
     PageEntry& entry = mem_.entry(page);
@@ -271,6 +287,7 @@ void Pager::on_node_down(node_id_t node) {
     }
 }
 
+// sem_post despierta exactamente al hilo que espera en esa ranura.
 void Pager::resolve_slot(int slot, int status) {
     if (status == DSM_OK && fault_started_us_[slot]) counters().note_fault_latency(now_us() - fault_started_us_[slot]);
     faults_[slot].result = static_cast<int16_t>(status);
@@ -288,7 +305,7 @@ void Pager::unlink_waiter(PageEntry& entry, uint16_t slot) {
     }
 }
 
-void Pager::sweep_timeouts() {
+void Pager::sweep_timeouts() {  // evita que un hilo quede dormido para siempre
     uint64_t now = now_ms();
     for (int i = 0; i < kQueueSize; i++) {
         if (!faults_[i].in_use.load() || !dispatched_[i].load()) continue;
@@ -298,9 +315,9 @@ void Pager::sweep_timeouts() {
         std::lock_guard<std::mutex> lk(mem_.page_lock(page));
         PageEntry& entry = mem_.entry(page);
         unlink_waiter(entry, static_cast<uint16_t>(i));
-        // Nobody left waiting: let a future fault retry with a fresh PAGE_REQUEST instead of
-        // staying stuck in a transitional state that nothing will ever resolve (E2 scope has
-        // no automatic retry/backoff; see request_timeout_ms_ in pager.h).
+        // Si ya nadie espera, un fallo futuro puede reintentar con un PAGE_REQUEST nuevo en vez de
+        // quedar atascado en un estado transitorio (E2 no tiene reintento automático; ver
+        // request_timeout_ms_ en pager.h).
         if (entry.waiters_head == NO_WAITER) entry.state = I;
         resolve_slot(i, DSM_ETIMEOUT);
     }
@@ -325,7 +342,7 @@ std::shared_ptr<Connection> Pager::data_connection(node_id_t home) {
 
 bool Pager::send_page_request(node_id_t home, page_id_t page, access_t access) {
     auto conn = data_connection(home);
-    if (!conn) return false;  // no route to the home: it is down or unreachable
+    if (!conn) return false;  // sin ruta al home: caído o inalcanzable
 
     Header h;
     h.type = PAGE_REQUEST;
@@ -335,13 +352,14 @@ bool Pager::send_page_request(node_id_t home, page_id_t page, access_t access) {
     return data_net_.send(conn, h, nullptr, 0) == DSM_OK;
 }
 
+// Llegó la respuesta del home: instalar la página y despertar a los hilos que la esperaban.
 void Pager::complete_grant(page_id_t page, version_t version, page_state_t granted, const uint8_t* data) {
     std::lock_guard<std::mutex> lk(mem_.page_lock(page));
     PageEntry& entry = mem_.entry(page);
-    if (version < entry.version) return;  // stale/duplicate reply (design section 6.2): discard
+    if (version < entry.version) return;  // respuesta atrasada o duplicada (sección 6.2): se descarta
 
-    if (data) mem_.install_page(page, data, granted);  // PAGE_DATA: copy bytes, then one mprotect
-    else mem_.apply_prot(page, granted);                // UPGRADE_ACK: the S copy's bytes already fit
+    if (data) mem_.install_page(page, data, granted);  // PAGE_DATA: copiar bytes y luego un mprotect
+    else mem_.apply_prot(page, granted);  // UPGRADE_ACK: la copia en S ya tiene los bytes
     entry.state = granted;
     entry.version = version;
 
@@ -369,14 +387,14 @@ void Pager::on_invalidate(const std::shared_ptr<Connection>& conn, const Header&
         std::lock_guard<std::mutex> lk(mem_.page_lock(page));
         PageEntry& entry = mem_.entry(page);
         if (entry.state == SM_P) {
-            // We lost our S copy while waiting for an upgrade (design section 3.5): the home
-            // will answer our still-pending request with PAGE_DATA(M) instead of UPGRADE_ACK.
+            // Perdimos la copia S mientras esperábamos el upgrade (sección 3.5): el home contestará la
+            // petición pendiente con PAGE_DATA(M) en vez de UPGRADE_ACK.
             entry.state = IM_P;
         } else if (entry.state == S) {
             mem_.apply_prot(page, I);
             entry.state = I;
         }
-        // Any other state: a stale/duplicate INVALIDATE for a copy we no longer have as S.
+        // Cualquier otro estado: INVALIDATE atrasado o duplicado de una copia que ya no tenemos en S.
     }
 
     Header ack;
@@ -386,6 +404,7 @@ void Pager::on_invalidate(const std::shared_ptr<Connection>& conn, const Header&
     data_net_.send(conn, ack, nullptr, 0);
 }
 
+// El home pide la página que tenemos en M (y quizá que la descartemos).
 void Pager::on_fetch(const std::shared_ptr<Connection>& conn, const Header& h, bool invalidate) {
     page_id_t page = h.page_id;
     std::vector<uint8_t> data;
@@ -396,8 +415,8 @@ void Pager::on_fetch(const std::shared_ptr<Connection>& conn, const Header& h, b
         std::lock_guard<std::mutex> lk(mem_.page_lock(page));
         PageEntry& entry = mem_.entry(page);
         if (entry.state == M) {
-            // Revoke write access first, copy after: a store that slipped in between the
-            // other order would be lost. The system view still sees the bytes either way.
+            // Primero quitar el permiso de escritura y después copiar: al revés se podría perder una
+            // escritura hecha entre ambos pasos. La vista de sistema sigue viendo los bytes.
             page_state_t next = invalidate ? I : S;
             mem_.apply_prot(page, next);
             data.resize(mem_.page_size());
@@ -406,8 +425,8 @@ void Pager::on_fetch(const std::shared_ptr<Connection>& conn, const Header& h, b
             version = entry.version;
             have_data = true;
         }
-        // Not in M: a stale/duplicate FETCH for a page we no longer own. The home's directory
-        // already has (or will get) the data from whoever it actually granted M to.
+        // No está en M: FETCH atrasado de una página que ya no es nuestra. El directorio del home ya
+        // tiene (o tendrá) los datos de quien realmente recibió M.
     }
 
     if (!have_data) return;
@@ -437,23 +456,21 @@ void Pager::on_coherence_message(const std::shared_ptr<Connection>& conn, const 
             on_fetch(conn, h, true);
             break;
         default:
-            // PAGE_REQUEST, FETCH_REPLY, INVALIDATE_ACK: home-side concerns (directory.cpp),
-            // not this node acting as a requester or copy-holder.
+            // PAGE_REQUEST, FETCH_REPLY, INVALIDATE_ACK: asuntos del home (directory.cpp), no de este
+            // nodo como solicitante o dueño de una copia.
             break;
     }
 }
 
 void Pager::on_error(const std::shared_ptr<Connection>&, const Header& h, const uint8_t*) {
-    // Matched by page_id, not seq: at most one PAGE_REQUEST is ever in flight per page (see
-    // handle_fault), so page_id alone identifies it. directory.cpp must echo the request's
-    // page_id back in an ERROR reply for this to work, which is this module's only
-    // expectation of it.
+    // Se identifica por page_id y no por seq: hay como máximo un PAGE_REQUEST en vuelo por página
+    // (ver handle_fault). Por eso directory.cpp devuelve el page_id de la petición en el ERROR.
     page_id_t page = h.page_id;
     std::lock_guard<std::mutex> lk(mem_.page_lock(page));
     PageEntry& entry = mem_.entry(page);
-    if (!is_transitional(entry.state)) return;  // nothing of ours is waiting on this page
+    if (!is_transitional(entry.state)) return;  // nada nuestro espera esta página
 
-    entry.state = I;  // the request failed; exactly as unavailable as before it was sent
+    entry.state = I;  // la petición falló; la página sigue tan inaccesible como antes
     uint16_t w = entry.waiters_head;
     entry.waiters_head = NO_WAITER;
     while (w != NO_WAITER) {

@@ -18,6 +18,7 @@ uint64_t now_ms() {
 
 }  // namespace
 
+// Estado de un FREE en curso: cuenta atómica de las páginas que faltan por limpiar.
 struct Allocator::FreeJob {
     std::atomic<uint32_t> left;
     std::shared_ptr<Connection> conn;
@@ -34,7 +35,7 @@ void Allocator::init(node_id_t my_id) {
 
 uint32_t Allocator::free_pages() {
     std::lock_guard<std::mutex> lk(lock_);
-    if (used_.empty()) return mem_.pages_per_node();  // not initialised yet: nothing is taken
+    if (used_.empty()) return mem_.pages_per_node();  // aún sin inicializar: nada está ocupado
     return static_cast<uint32_t>(std::count(used_.begin(), used_.end(), 0));
 }
 
@@ -58,10 +59,10 @@ bool Allocator::alive(node_id_t n) {
     return ms_.node_info(n, info) && info.state != DEAD && info.state != LEFT;
 }
 
-// ---------------------------------------------------------------- home side
+// ---------------------------------------------------------------- lado home
 
-// Takes pages out of this node's range. Returns DSM_OK with the pages reserved in
-// (first, count), DSM_ENOMEM if they are not there.
+// Toma páginas del rango de este nodo. DSM_OK con las páginas reservadas en (first, count),
+// DSM_ENOMEM si no hay.
 int Allocator::reserve(const Request& r, uint16_t flags, node_id_t requester, uint32_t& first, uint32_t& count) {
     const uint32_t P = mem_.pages_per_node();
     const page_id_t base = mem_.first_page_of(my_id_);
@@ -69,14 +70,16 @@ int Allocator::reserve(const Request& r, uint16_t flags, node_id_t requester, ui
     uint32_t start = r.alloc_start;
     {
         std::lock_guard<std::mutex> lk(lock_);
-        if (used_.empty()) return DSM_ENOMEM;  // a request that beat init() here
+        if (used_.empty()) return DSM_ENOMEM;  // una petición que llegó antes que init()
         if (flags & F_ALLOC_ANY) {
             cnt = r.n_pages;
-            // Even nodes pack small blocks at the start of their range and odd nodes at the
-            // end. An allocation that spans ranges needs the free tail of one range and the
-            // free start of the next, so this keeps those two ends free for the pair (2k, 2k+1).
+            // Los nodos pares acumulan bloques pequeños al inicio de su rango y los impares al final. Una
+            // reserva que cruza rangos necesita la cola libre de uno y el inicio libre del siguiente, así
+            // que esto deja libres esos extremos para la pareja (2k, 2k+1).
             bool found = false;
             uint32_t run = 0;
+            // First fit: se busca el primer hueco contiguo suficiente (algoritmo clásico de asignación de
+            // memoria en SO).
             if (my_id_ % 2 == 0) {
                 for (uint32_t i = 0; i < P && !found; i++) {
                     run = used_[i] ? 0 : run + 1;
@@ -95,7 +98,7 @@ int Allocator::reserve(const Request& r, uint16_t flags, node_id_t requester, ui
             while (tail < P && !used_[P - 1 - tail]) tail++;
             if (tail == 0) return DSM_ENOMEM;
             cnt = std::min(tail, r.n_pages);
-            off = P - cnt;  // the end of the range, so the next range continues it
+            off = P - cnt;  // el final del rango, para que el siguiente rango lo continúe
             start = base + off;
         } else {
             if (r.first_page < base || r.n_pages == 0 || r.first_page - base + r.n_pages > P) return DSM_EINVAL;
@@ -105,6 +108,8 @@ int Allocator::reserve(const Request& r, uint16_t flags, node_id_t requester, ui
                 if (used_[i]) return DSM_ENOMEM;
         }
 
+        // Marca las páginas como ocupadas. Orden de locks: primero alloc_lock y luego page_lock;
+        // respetar siempre el mismo orden evita interbloqueos.
         for (uint32_t i = off; i < off + cnt; i++) {
             used_[i] = 1;
             page_id_t p = base + i;
@@ -171,8 +176,8 @@ void Allocator::on_free(const std::shared_ptr<Connection>& conn, const Header& h
         auto it = std::find_if(pieces_.begin(), pieces_.end(), [&](const Piece& p) {
             return p.rec.first_page == first && (alloc_id == 0 || p.rec.alloc_id == alloc_id);
         });
-        // n_pages == 0 means "the allocation that starts here": a piece in the middle of an
-        // allocation must not be freed by itself.
+        // n_pages == 0 significa "la reserva que empieza aquí": una porción intermedia de una reserva
+        // no se puede liberar sola.
         if (it == pieces_.end() || (n_pages == 0 && it->alloc_start != first)) {
             cp_.reply(conn, h, FREE_ACK, DSM_ENOTFOUND);
             return;
@@ -195,6 +200,7 @@ void Allocator::on_free(const std::shared_ptr<Connection>& conn, const Header& h
         }
     }
 
+    // shared_ptr: el trabajo vive mientras alguna de las lambdas pendientes lo use.
     auto job = std::make_shared<FreeJob>();
     job->left = piece.rec.n_pages;
     job->conn = conn;
@@ -206,8 +212,8 @@ void Allocator::on_free(const std::shared_ptr<Connection>& conn, const Header& h
     w.u32(piece.alloc_start);
     LOG_INFO("alloc %08x: pages %u..%u freed", piece.rec.alloc_id, piece.rec.first_page,
              piece.rec.first_page + piece.rec.n_pages - 1);
-    // The ACK goes out when the last page is clean, so a returned dsm_free() means the pages
-    // really are free (no stale copy survives anywhere).
+    // El ACK sale cuando la última página quedó limpia, así que un dsm_free() que retorna implica
+    // que las páginas están realmente libres (no sobrevive ninguna copia vieja).
     for (uint32_t i = 0; i < piece.rec.n_pages; i++)
         dir_.free_page(piece.rec.first_page + i, [this, job] {
             if (--job->left == 0) cp_.reply(job->conn, job->req, FREE_ACK, DSM_OK, job->reply.data(), job->reply.size());
@@ -222,7 +228,7 @@ void Allocator::on_message(const std::shared_ptr<Connection>& conn, const Header
     }
 }
 
-// ------------------------------------------------------------- requester side
+// ------------------------------------------------------------- lado solicitante
 
 int Allocator::ask_home(node_id_t home, const Request& r, uint16_t flags, uint32_t& first, uint32_t& count) {
     std::vector<uint8_t> payload;
@@ -265,6 +271,7 @@ void Allocator::give_back(const std::vector<std::pair<uint32_t, uint32_t>>& piec
     }
 }
 
+// Redondea el tamaño hacia arriba a páginas completas (la unidad de asignación es la página).
 int64_t Allocator::allocate(size_t size, const std::string& name, uint32_t* alloc_id_out) {
     const uint64_t ps = cfg_.page_size;
     const uint32_t n = static_cast<uint32_t>((size + ps - 1) / ps);
@@ -272,7 +279,7 @@ int64_t Allocator::allocate(size_t size, const std::string& name, uint32_t* allo
     if (size == 0 || n == 0) return DSM_EINVAL;
 
     Request r;
-    r.alloc_id = ((my_id_ + 1u) << 24) | (next_id_.fetch_add(1) & 0xFFFFFF);
+    r.alloc_id = ((my_id_ + 1u) << 24) | (next_id_.fetch_add(1) & 0xFFFFFF);  // id único: nodo en los 8 bits altos + contador atómico
     r.pid = getpid();
     r.size = size;
     if (alloc_id_out) *alloc_id_out = r.alloc_id;
@@ -281,7 +288,7 @@ int64_t Allocator::allocate(size_t size, const std::string& name, uint32_t* allo
     const size_t known = ms_.snapshot().size();
     int last_err = DSM_ENOMEM;
 
-    // 1. All inside one range: the cheapest case, and the own range is tried first.
+    // 1. Todo dentro de un rango: el caso más barato; primero el propio.
     if (n <= P) {
         for (size_t k = 0; k < known; k++) {
             node_id_t node = static_cast<node_id_t>((my_id_ + k) % known);
@@ -295,7 +302,7 @@ int64_t Allocator::allocate(size_t size, const std::string& name, uint32_t* allo
         }
     }
 
-    // 2. Spanning: the tail of one range and the start of the following ones.
+    // 2. Cruzando rangos: la cola de uno y el inicio de los siguientes.
     for (size_t k = 0; k < known; k++) {
         node_id_t s = static_cast<node_id_t>((my_id_ + k) % known);
         if (!alive(s)) continue;
@@ -330,7 +337,7 @@ int64_t Allocator::allocate(size_t size, const std::string& name, uint32_t* allo
             remaining -= count;
         }
         if (!failed) return start;
-        give_back(done, r.alloc_id);
+        give_back(done, r.alloc_id);  // todo o nada: se devuelve lo ya reservado
     }
     return last_err;
 }
@@ -359,7 +366,7 @@ int Allocator::release(page_id_t first_page, uint32_t& alloc_id_out) {
         uint32_t take = std::min(remaining, range_end - p);
         ControlPlane::Reply r2;
         rc = free_piece(node, alloc_id, p, take, r2);
-        if (rc != DSM_OK) result = rc;  // keep going: free what can still be freed
+        if (rc != DSM_OK) result = rc;  // se sigue: liberar lo que aún se pueda
         p += take;
         remaining -= take;
     }

@@ -16,9 +16,9 @@ std::vector<uint8_t> id_payload(uint32_t id, uint16_t extra, bool with_extra) {
 
 // ------------------------------------------------------------------ client side
 
-// Only LOCK_ACQUIRE is repeated when the coordinator turns out to be gone: nothing was granted
-// yet, and the new coordinator starts with empty tables. A barrier that failed with
-// DSM_ENODEDOWN was failed on purpose (a participant died) and entering again would count twice.
+// Solo LOCK_ACQUIRE se repite si el coordinador resulta caído: aún no se concedió nada y el
+// nuevo coordinador empieza con tablas vacías. Una barrera que falló con DSM_ENODEDOWN falló a
+// propósito (murió un participante) y volver a entrar contaría dos veces.
 int Sync::call_coordinator(kadp_type type, uint32_t id, uint16_t extra, uint32_t timeout_ms) {
     const int attempts = type == LOCK_ACQUIRE ? 3 : 1;
     for (int attempt = 0; attempt < attempts; attempt++) {
@@ -30,20 +30,22 @@ int Sync::call_coordinator(kadp_type type, uint32_t id, uint16_t extra, uint32_t
         ControlPlane::Reply rep;
         int rc = cp_.call(coord, h, payload.data(), payload.size(), rep, timeout_ms);
         if (rc != DSM_ENODEDOWN) return rc;
-        // Not reachable, or not the coordinator any more: give the election a moment.
+        // Inalcanzable o ya no es coordinador: dar un momento a la elección.
         usleep(300 * 1000);
         if (ms_.coordinator_id() == coord && attempt > 0) break;
     }
     return DSM_ENODEDOWN;
 }
 
+// Dos niveles de exclusión: primero entre los hilos de este nodo (variable de condición) y
+// luego entre nodos (coordinador). wait suelta el mutex mientras duerme, sin espera activa.
 int Sync::lock(uint32_t lock_id) {
     {
         std::unique_lock<std::mutex> lk(local_lock_);
         local_cv_.wait(lk, [&] { return !local_held_[lock_id]; });
         local_held_[lock_id] = true;
     }
-    int rc = call_coordinator(LOCK_ACQUIRE, lock_id, 0, 0);
+    int rc = call_coordinator(LOCK_ACQUIRE, lock_id, 0, 0);  // timeout 0: se bloquea hasta que el lock sea concedido
     if (rc != DSM_OK) {
         std::lock_guard<std::mutex> lk(local_lock_);
         local_held_[lock_id] = false;
@@ -64,6 +66,7 @@ int Sync::unlock(uint32_t lock_id) {
     return rc;
 }
 
+// Barrera: nadie continúa hasta que lleguen n_participants.
 int Sync::barrier(uint32_t barrier_id, uint16_t n_participants) {
     if (n_participants == 0) return DSM_EINVAL;
     return call_coordinator(BARRIER_ENTER, barrier_id, n_participants, 0);
@@ -71,6 +74,7 @@ int Sync::barrier(uint32_t barrier_id, uint16_t n_participants) {
 
 // ------------------------------------------------------------ coordinator side
 
+// Entrega el lock al siguiente de la cola FIFO que siga vivo, o lo deja libre.
 void Sync::grant_next(uint32_t, LockState& st) {
     while (!st.queue.empty()) {
         Waiter w = st.queue.front();
@@ -94,6 +98,8 @@ void Sync::on_message(const std::shared_ptr<Connection>& conn, const Header& h, 
         return cp_.reply(conn, h, h.type == BARRIER_ENTER ? BARRIER_RELEASE : LOCK_GRANT, DSM_ENODEDOWN);
     }
 
+    // Lado coordinador. Corre en el listener: nunca se bloquea; si el lock está ocupado solo guarda
+    // al solicitante y responde más tarde. La respuesta tardía es lo que "despierta" al nodo.
     std::lock_guard<std::mutex> lk(lock_);
     Waiter w{h.src_node, conn, h};
     switch (h.type) {
@@ -103,7 +109,7 @@ void Sync::on_message(const std::shared_ptr<Connection>& conn, const Header& h, 
                 st.holder = h.src_node;
                 cp_.reply(conn, h, LOCK_GRANT, DSM_OK);
             } else {
-                st.queue.push_back(w);  // FIFO; answered by grant_next()
+                st.queue.push_back(w);  // FIFO; la contesta grant_next()
                 LOG_DEBUG("lock %u held by node %d, node %u queued", id, st.holder, h.src_node);
             }
             break;
@@ -126,6 +132,7 @@ void Sync::on_message(const std::shared_ptr<Connection>& conn, const Header& h, 
             }
             b.n = n;
             b.arrived.push_back(w);
+            // Llegaron todos: se responde a cada uno y la barrera se reinicia.
             if (b.arrived.size() >= b.n) {
                 LOG_INFO("barrier %u released (%u participants)", id, b.n);
                 for (Waiter& a : b.arrived) cp_.reply(a.conn, a.req, BARRIER_RELEASE, DSM_OK);
@@ -138,6 +145,7 @@ void Sync::on_message(const std::shared_ptr<Connection>& conn, const Header& h, 
     }
 }
 
+// Si muere un nodo se liberan sus locks, para que no queden tomados para siempre.
 void Sync::on_node_down(node_id_t node) {
     if (!ms_.is_coordinator()) return;
     std::lock_guard<std::mutex> lk(lock_);

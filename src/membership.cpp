@@ -18,10 +18,9 @@ uint64_t now_ms() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-// NodeInfo.ipv4 is kept in host byte order everywhere in memory; this converts it to a
-// dotted string for connect_to() and for log lines. The wire format (write_node_info) is
-// unrelated: it serialises the same host-order value field by field, big-endian, like any
-// other integer in the protocol (section 6.2).
+// NodeInfo.ipv4 se guarda en orden de bytes del host en memoria; esto la convierte a texto para
+// connect_to() y los logs. El formato de red (write_node_info) la serializa campo por campo en
+// big-endian, como cualquier entero del protocolo (sección 6.2).
 std::string ipv4_to_string(uint32_t host_order_ip) {
     in_addr a{};
     a.s_addr = htonl(host_order_ip);
@@ -30,10 +29,9 @@ std::string ipv4_to_string(uint32_t host_order_ip) {
     return buf;
 }
 
-// Picks this machine's advertisable IPv4 (section 1 of
-// documentacion/.../Entorno_Laboratorio.md: the lab's real interface, never loopback or a
-// virtual bridge such as docker0, which other machines cannot reach). Falls back to loopback
-// for same-machine testing when no such interface exists.
+// Elige la IPv4 que esta máquina anuncia: la interfaz real del laboratorio, nunca loopback ni un
+// puente virtual como docker0, inalcanzable para otras máquinas. Si no hay ninguna, usa
+// loopback para pruebas en la misma máquina.
 uint32_t detect_local_ipv4() {
     uint32_t chosen = INADDR_LOOPBACK;
     ifaddrs* list = nullptr;
@@ -51,12 +49,12 @@ uint32_t detect_local_ipv4() {
     return chosen;
 }
 
-// True when `host` names one of this machine's own interfaces: the join probe (section 7.1)
-// must skip its own slot there, or it would send itself a JOIN.
+// True si `host` es una interfaz de esta máquina: el sondeo del JOIN (sección 7.1) debe saltar
+// su propio slot ahí, o se enviaría un JOIN a sí mismo.
 bool is_local_host(const std::string& host) {
     if (host == "127.0.0.1" || host == "localhost") return true;
     in_addr target{};
-    if (inet_pton(AF_INET, host.c_str(), &target) != 1) return false;  // a hostname: not resolved here
+    if (inet_pton(AF_INET, host.c_str(), &target) != 1) return false;  // es un nombre: aquí no se resuelve
 
     bool found = false;
     ifaddrs* list = nullptr;
@@ -70,8 +68,8 @@ bool is_local_host(const std::string& host) {
     return found;
 }
 
-// Wire layout of one NodeInfo (table 7.1), without the struct's 7 trailing padding bytes:
-// the payload is read back field by field, so there is nothing to pad for alignment.
+// Formato de red de un NodeInfo (tabla 7.1), sin los 7 bytes de relleno del struct: se lee
+// campo por campo, así que no hay nada que alinear.
 void write_node_info(ByteWriter& w, const NodeInfo& n) {
     w.u16(n.node_id);
     w.u8(n.state);
@@ -113,12 +111,14 @@ NodePorts node_ports(const Config& cfg, uint8_t slot) {
             static_cast<uint16_t>(base + 3)};
 }
 
+// Cada proceso del mismo host usa un slot distinto, o sea otro grupo de puertos. bind falla si
+// el puerto ya está ocupado, y así se detecta un slot en uso.
 bool Membership::bind_slot() {
     for (uint32_t s = 0; s < cfg_.max_nodes_per_host; s++) {
         NodePorts ports = node_ports(cfg_, static_cast<uint8_t>(s));
         if (ctrl_net_.listen(ports.ctrl) != DSM_OK) continue;
         if (hb_net_.listen(ports.hb) != DSM_OK) {
-            ctrl_net_.stop();  // releases the control port so the next slot can try it cleanly
+            ctrl_net_.stop();  // libera el puerto de control para que el siguiente slot empiece limpio
             continue;
         }
         slot_ = static_cast<uint8_t>(s);
@@ -144,6 +144,7 @@ bool Membership::found_cluster() {
     info.free_pages = info.mem_pages;
     info.joined_ms = info.last_hb_ms = now_ms();
 
+    // unique_lock sobre shared_mutex = acceso exclusivo (escritor).
     std::unique_lock<std::shared_mutex> lk(nodes_lock_);
     nodes_.clear();
     nodes_.push_back(info);
@@ -153,25 +154,26 @@ bool Membership::found_cluster() {
     return true;
 }
 
-// Returns DSM_OK on success, DSM_ENODEDOWN if nobody answered after two full passes (the
-// caller should then found_cluster()), or a definitive rejection (DSM_ECONFIG, DSM_EFULL)
-// from a coordinator that does exist, which the caller must not paper over by founding
-// a second, inconsistent cluster.
+// Devuelve DSM_OK si entró, DSM_ENODEDOWN si nadie contestó tras dos pasadas (el que llama debe
+// fundar el clúster), o un rechazo definitivo (DSM_ECONFIG, DSM_EFULL) de un coordinador que sí
+// existe: en ese caso no se debe fundar un segundo clúster inconsistente.
 int Membership::join_existing() {
     std::random_device rd;
     std::mt19937 gen(rd());
     std::uniform_int_distribution<int> jitter_ms(0, 500);
 
     for (int attempt = 0; attempt < 2; attempt++) {
+        // Espera aleatoria (jitter): evita que dos nodos que arrancan a la vez reintenten
+        // sincronizados y funden dos clústeres.
         if (attempt == 1) std::this_thread::sleep_for(std::chrono::milliseconds(jitter_ms(gen)));
 
         for (const auto& host : cfg_.hosts) {
             for (uint32_t s = 0; s < cfg_.max_nodes_per_host; s++) {
-                if (is_local_host(host) && s == slot_) continue;  // that candidate would be myself
+                if (is_local_host(host) && s == slot_) continue;  // ese candidato sería yo mismo
 
                 NodePorts ports = node_ports(cfg_, static_cast<uint8_t>(s));
                 auto conn = ctrl_net_.connect_to(host, ports.ctrl, cfg_.connect_timeout_ms);
-                if (!conn) continue;  // nobody there (yet); try the next candidate
+                if (!conn) continue;  // nadie ahí (todavía)
 
                 uint32_t seq = seq_.fetch_add(1);
                 {
@@ -192,11 +194,12 @@ int Membership::join_existing() {
                 h.seq = seq;
                 if (ctrl_net_.send(conn, h, payload.data(), payload.size()) != DSM_OK) continue;
 
+                // Se duerme hasta que el hilo listener reciba la respuesta o venza el plazo.
                 std::unique_lock<std::mutex> lk(join_wait_lock_);
                 bool answered = join_wait_cv_.wait_for(lk, std::chrono::milliseconds(cfg_.request_timeout_ms),
                                                         [&] { return !join_wait_pending_; });
                 if (!answered) {
-                    join_wait_pending_ = false;  // stop matching a late reply to this abandoned attempt
+                    join_wait_pending_ = false;  // que una respuesta tardía no se asocie a este intento
                     lk.unlock();
                     LOG_INFO("no answer from %s:%u, trying next candidate", host.c_str(), ports.ctrl);
                     conn->close_now();
@@ -229,6 +232,8 @@ int Membership::join_existing() {
     return DSM_ENODEDOWN;
 }
 
+// Secuencia: elegir IP, ocupar un slot, registrar manejadores, arrancar los listeners, entrar o
+// fundar el clúster y lanzar el hilo de heartbeat.
 int Membership::join() {
     local_ipv4_ = detect_local_ipv4();
     if (!bind_slot()) return DSM_ENET;
@@ -262,6 +267,7 @@ void Membership::stop() {
 }
 
 node_id_t Membership::coordinator_id() const {
+    // shared_lock = acceso compartido (lector).
     std::shared_lock<std::shared_mutex> lk(nodes_lock_);
     for (const NodeInfo& n : nodes_)
         if (n.state != DEAD && n.state != LEFT) return n.node_id;
@@ -288,9 +294,9 @@ void Membership::send_to_others(Header h, const void* payload, size_t len, node_
     }
 }
 
-// Marks `id` DEAD here and tells everybody else. Only the coordinator is expected to call it
-// (the others learn from NODE_DEAD), but a duplicate announcement is harmless: mark_down()
-// acts once per node.
+// Marca `id` como DEAD aquí y avisa a los demás. Se espera que solo lo llame el coordinador (el
+// resto se entera por NODE_DEAD), pero un anuncio repetido no hace daño: mark_down() actúa una
+// sola vez por nodo.
 void Membership::announce_dead(node_id_t id) {
     mark_down(id, DEAD);
     std::vector<uint8_t> payload;
@@ -311,6 +317,7 @@ void Membership::mark_down(node_id_t id, node_state_t how) {
     }
     if (how == LEFT) LOG_INFO("node %u LEFT the cluster", id);
     else LOG_ERROR("node %u is DEAD", id);
+    // El manejador se llama sin el lock, para no invertir el orden de locks con otros módulos.
     if (down_handler_) down_handler_(id, how == LEFT);
 }
 
@@ -330,7 +337,7 @@ node_id_t Membership::add_node_locked(const NodeInfo& info) {
     if (info.node_id == nodes_.size()) {
         nodes_.push_back(info);
     } else if (info.node_id < nodes_.size()) {
-        nodes_[info.node_id] = info;  // a duplicate JOIN_ACK/NODE_ANNOUNCE: refresh in place
+        nodes_[info.node_id] = info;  // JOIN_ACK/NODE_ANNOUNCE repetido: se actualiza en su lugar
     } else {
         LOG_WARN("node %u announced out of order (only know %zu nodes), ignored", info.node_id, nodes_.size());
     }
@@ -370,6 +377,7 @@ void Membership::on_ctrl_error(const std::shared_ptr<Connection>&, const Header&
     }
 }
 
+// Lado coordinador de un JOIN: validar, asignar ID, responder con la tabla y anunciar al nuevo.
 void Membership::handle_join(const std::shared_ptr<Connection>& conn, const Header& h, const uint8_t* payload) {
     ByteReader r(payload, h.payload_len);
     uint32_t ipv4 = r.u32();
@@ -406,9 +414,9 @@ void Membership::handle_join(const std::shared_ptr<Connection>& conn, const Head
         ctrl_net_.send(conn, ack, ack_payload.data(), ack_payload.size());
     };
 
-    // E2 simplification: no multi-hop FORWARDED relay (design section 7.1 step 5). The
-    // joiner's own probe (join_existing()) tries every candidate until it reaches the real
-    // coordinator directly, so this rejection is enough to make it move on.
+    // Simplificación de E2: no hay reenvío FORWARDED de varios saltos (sección 7.1, paso 5). El
+    // sondeo del que entra (join_existing()) prueba cada candidato hasta llegar al coordinador, así
+    // que rechazar basta para que siga.
     if (!is_coordinator()) {
         LOG_INFO("not the coordinator, rejecting JOIN from slot %u", slot);
         reject(DSM_ENODEDOWN);
@@ -422,21 +430,20 @@ void Membership::handle_join(const std::shared_ptr<Connection>& conn, const Head
 
     std::unique_lock<std::shared_mutex> lk(nodes_lock_);
 
-    // A retry can cross with a reply that was just slow, not lost (e.g. request_timeout_ms
-    // is tight, or the network briefly stalled): the same (ipv4, slot) means the same
-    // physical node asking again, so it gets its existing id back instead of a second one.
+    // Un reintento puede cruzarse con una respuesta lenta pero no perdida: el mismo (ipv4, slot) es
+    // el mismo nodo físico preguntando otra vez, así que recupera su id en vez de recibir otro.
     node_id_t stale_id = NODE_NONE;
     for (const auto& n : nodes_) {
         if (n.ipv4 != ipv4 || n.slot != slot || n.state == LEFT || n.state == DEAD) continue;
         if (now_ms() - n.joined_ms > 2ULL * cfg_.request_timeout_ms) {
-            // Too late to be a retry: that process was replaced by a new one in the same slot,
-            // so the old incarnation (and its pages) is gone. It gets a fresh id below.
+            // Demasiado tarde para ser un reintento: otro proceso reemplazó al anterior en el mismo slot,
+            // así que la encarnación vieja (y sus páginas) ya no existe. Abajo recibe un id nuevo.
             stale_id = n.node_id;
             continue;
         }
         node_id_t existing_id = n.node_id;
         if (static_cast<size_t>(existing_id) >= ctrl_conn_.size()) ctrl_conn_.resize(existing_id + 1);
-        ctrl_conn_[existing_id] = conn;  // the retry's fresh connection replaces the old one
+        ctrl_conn_[existing_id] = conn;  // la conexión nueva del reintento reemplaza a la vieja
         std::vector<NodeInfo> table_copy = nodes_;
         lk.unlock();
         LOG_INFO("node %u re-joined (a retry of an earlier reply), resending its assignment", existing_id);
@@ -452,6 +459,7 @@ void Membership::handle_join(const std::shared_ptr<Connection>& conn, const Head
     }
     if (stale_id != NODE_NONE) {
         lk.unlock();
+        // Se suelta el lock antes de llamar a otros módulos y se vuelve a tomar después.
         announce_dead(stale_id);
         lk.lock();
     }
@@ -472,14 +480,14 @@ void Membership::handle_join(const std::shared_ptr<Connection>& conn, const Head
 
     node_id_t new_id = add_node_locked(info);
     if (static_cast<size_t>(new_id) >= ctrl_conn_.size()) ctrl_conn_.resize(new_id + 1);
-    ctrl_conn_[new_id] = conn;  // kept open: the only place NODE_ANNOUNCE can reach this node later
+    ctrl_conn_[new_id] = conn;  // se mantiene abierta para llegar luego a este nodo
     std::vector<NodeInfo> table_copy = nodes_;
     lk.unlock();
 
     LOG_INFO("node %u joined (ip %s, slot %u)", new_id, ipv4_to_string(ipv4).c_str(), slot);
     send_ack(new_id, table_copy);
 
-    // table_copy, just sent above, already includes the new node, so it does not need this.
+    // table_copy, recién enviada, ya incluye al nodo nuevo, así que él no necesita este anuncio.
     std::vector<uint8_t> announce_payload;
     ByteWriter aw(announce_payload);
     write_node_info(aw, info);
@@ -488,15 +496,15 @@ void Membership::handle_join(const std::shared_ptr<Connection>& conn, const Head
     announce.seq = seq_.fetch_add(1);
     announce.src_node = my_id_;
 
-    // Through the control plane, not through ctrl_conn_: after a coordinator change this node
-    // has no accepted link to the older members, but it can always dial them.
+    // Por el plano de control y no por ctrl_conn_: tras un cambio de coordinador este nodo no tiene
+    // enlaces aceptados de los miembros viejos, pero siempre puede conectarse a ellos.
     send_to_others(announce, announce_payload.data(), announce_payload.size(), new_id);
 }
 
 
 void Membership::handle_join_ack(const Header& h, const uint8_t* payload) {
     std::lock_guard<std::mutex> lk(join_wait_lock_);
-    if (!join_wait_pending_ || h.seq != join_wait_seq_) return;  // not ours, or we already gave up
+    if (!join_wait_pending_ || h.seq != join_wait_seq_) return;  // no es nuestra o ya nos rendimos
 
     ByteReader r(payload, h.payload_len);
     uint16_t assigned_id = r.u16();
@@ -560,17 +568,17 @@ void Membership::on_heartbeat(const std::shared_ptr<Connection>& conn, const Hea
     if (h.type != HEARTBEAT || h.src_node == NODE_NONE) return;
     ByteReader r(payload, h.payload_len);
     uint32_t free_pages = r.u32();
-    r.u32();  // faults: no pager to report from yet (E2 scope)
-    r.u64();  // sender's timestamp: unused, see the comment on last_hb_ms below
+    r.u32();  // fallos: aún sin pager que informar (E2)
+    r.u64();  // reloj del emisor: no se usa, ver last_hb_ms
     if (!r.ok()) return;
 
     std::unique_lock<std::shared_mutex> lk(nodes_lock_);
-    if (h.src_node >= nodes_.size()) return;  // from a node we have not been told about yet
+    if (h.src_node >= nodes_.size()) return;  // de un nodo del que aún no nos han avisado
     NodeInfo& n = nodes_[h.src_node];
-    if (n.state == DEAD || n.state == LEFT) return;  // officially gone; it must rejoin as a new node
+    if (n.state == DEAD || n.state == LEFT) return;  // oficialmente fuera; debe volver a entrar como nodo nuevo
     bool was_down = n.missed_hb > 0 || n.state != ALIVE;
-    // Our own clock, not the sender's timestamp field: the two nodes' clocks are never
-    // assumed to be in sync, and last_hb_ms only has to measure elapsed time on this node.
+    // Se usa nuestro reloj y no el del emisor: no se asume que los relojes estén sincronizados, y
+    // last_hb_ms solo mide tiempo transcurrido en este nodo.
     n.last_hb_ms = now_ms();
     n.free_pages = free_pages;
     n.missed_hb = 0;
@@ -583,6 +591,7 @@ void Membership::on_heartbeat(const std::shared_ptr<Connection>& conn, const Hea
     if (was_down) LOG_INFO("node %u is ALIVE again", h.src_node);
 }
 
+// Envía un latido a cada nodo vivo: "sigo aquí" más las páginas libres.
 void Membership::send_heartbeats() {
     std::vector<NodeInfo> table = snapshot();
     uint32_t free_pages = free_pages_fn_ ? free_pages_fn_() : cfg_.pages_per_node();
@@ -590,7 +599,7 @@ void Membership::send_heartbeats() {
     std::vector<uint8_t> payload;
     ByteWriter w(payload);
     w.u32(free_pages);
-    w.u32(0);  // faults: no pager to report from yet (E2 scope)
+    w.u32(0);  // fallos: aún sin pager que informar (E2)
     w.u64(static_cast<uint64_t>(now_ms()));
 
     for (const auto& peer : table) {
@@ -603,7 +612,7 @@ void Membership::send_heartbeats() {
         }
         if (!conn || conn->closed.load()) {
             conn = hb_net_.connect_to(ipv4_to_string(peer.ipv4), peer.port_hb, cfg_.connect_timeout_ms);
-            if (!conn) continue;  // they may be down; check_missed_heartbeats() will notice
+            if (!conn) continue;  // puede estar caído; check_missed_heartbeats() lo notará
             std::unique_lock<std::shared_mutex> lk(nodes_lock_);
             if (peer.node_id >= hb_conn_.size()) hb_conn_.resize(peer.node_id + 1);
             hb_conn_[peer.node_id] = conn;
@@ -617,6 +626,8 @@ void Membership::send_heartbeats() {
     }
 }
 
+// Detector de fallos: cuenta latidos perdidos. ALIVE -> SUSPECT -> DEAD. El estado intermedio
+// evita declarar muerto a un nodo por un retraso momentáneo.
 void Membership::check_missed_heartbeats() {
     uint64_t now = now_ms();
     std::vector<node_id_t> gone;
@@ -624,7 +635,7 @@ void Membership::check_missed_heartbeats() {
         std::unique_lock<std::shared_mutex> lk(nodes_lock_);
         for (auto& n : nodes_) {
             if (n.node_id == my_id_ || n.state == DEAD || n.state == LEFT) continue;
-            if (now - n.last_hb_ms < cfg_.hb_interval_ms) continue;  // heard from them recently enough
+            if (now - n.last_hb_ms < cfg_.hb_interval_ms) continue;  // se supo de él hace poco
 
             n.missed_hb++;
             if (n.missed_hb == cfg_.hb_suspect_after && n.state == ALIVE) {
@@ -635,9 +646,9 @@ void Membership::check_missed_heartbeats() {
             }
         }
     }
-    // Made official outside the lock: the down handler touches other modules. Every node does
-    // this from its own heartbeats; NODE_DEAD from the coordinator only makes the ones that
-    // have not noticed yet agree (design section 7.3).
+    // Se hace oficial fuera del lock porque el down handler toca otros módulos. Cada nodo lo hace
+    // con sus propios latidos; el NODE_DEAD del coordinador solo pone de acuerdo a los que aún no
+    // lo notaron (sección 7.3).
     for (node_id_t id : gone) {
         mark_down(id, DEAD);
         if (is_coordinator()) {
@@ -651,6 +662,7 @@ void Membership::check_missed_heartbeats() {
     }
 }
 
+// Hilo de heartbeat: un tic cada hb_interval_ms.
 void Membership::heartbeat_loop() {
     uint64_t next_tick = now_ms();
     while (running_.load()) {
@@ -659,7 +671,7 @@ void Membership::heartbeat_loop() {
             send_heartbeats();
             next_tick = now_ms() + cfg_.hb_interval_ms;
         }
-        // Short slices instead of one long sleep, so stop() takes effect promptly.
+        // Siestas cortas en vez de una larga, para que stop() haga efecto pronto.
         std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint32_t>(50, cfg_.hb_interval_ms)));
     }
 }

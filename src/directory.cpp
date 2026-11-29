@@ -7,7 +7,7 @@
 #include "stats.h"
 
 namespace {
-uint64_t bit(node_id_t n) { return n < 64 ? 1ULL << n : 0; }
+uint64_t bit(node_id_t n) { return n < 64 ? 1ULL << n : 0; }  // máscara de un nodo dentro del copyset (64 bits)
 uint64_t now_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -20,7 +20,7 @@ void Directory::init(node_id_t my_id) {
     slots_.resize(mem_.pages_per_node());
     for (auto& s : slots_) {
         s.e.owner = NODE_NONE;
-        s.e.state = D_SHARED;  // untouched memory is zeros held by the home, no copies yet
+        s.e.state = D_SHARED;  // memoria sin tocar: ceros en el home, sin copias
         s.e.queue_head = s.e.queue_tail = NO_WAITER;
     }
 }
@@ -56,6 +56,7 @@ bool Directory::is_down(node_id_t n) {
     return n < down_.size() && down_[n];
 }
 
+// Corre en el hilo listener: atiende mensajes del lado home.
 void Directory::on_message(const std::shared_ptr<Connection>& conn, const Header& h, const uint8_t* payload) {
     switch (h.type) {
         case PAGE_REQUEST: on_page_request(conn, h); break;
@@ -78,7 +79,7 @@ void Directory::send_control(const std::shared_ptr<Connection>& conn, kadp_type 
 void Directory::send_error(const std::shared_ptr<Connection>& conn, const Header& req, int status) {
     Header h;
     h.type = KADP_ERROR;
-    h.page_id = req.page_id;  // pager.cpp matches the failed request by page_id
+    h.page_id = req.page_id;  // pager.cpp identifica la petición fallida por page_id
     h.seq = req.seq;
     h.status = static_cast<int16_t>(status);
     h.src_node = my_id_;
@@ -87,7 +88,7 @@ void Directory::send_error(const std::shared_ptr<Connection>& conn, const Header
 
 void Directory::send_data(page_id_t page, const Req& r, version_t version, bool grant_m, const uint8_t* data) {
     std::vector<uint8_t> buf;
-    if (!data) {  // the home's own copy is the current one
+    if (!data) {  // la copia del home es la vigente
         buf.resize(mem_.page_size());
         mem_.copy_out(page, buf.data());
         data = buf.data();
@@ -121,7 +122,7 @@ void Directory::free_page(page_id_t page, std::function<void()> done) {
     }
     Req req{NODE_NONE, ACC_WRITE, 0, nullptr, std::move(done)};
     std::lock_guard<std::mutex> lk(dir_lock(page));
-    s->allocated = false;  // from here on, new requests get DSM_ENOTALLOC
+    s->allocated = false;  // desde ahora las peticiones nuevas reciben DSM_ENOTALLOC
     if (s->e.busy) {
         s->queue.push_back(std::move(req));
         return;
@@ -139,6 +140,7 @@ void Directory::on_page_request(const std::shared_ptr<Connection>& conn, const H
         return;
     }
 
+    // Se recuerda la conexión del solicitante para poder invalidar o pedirle la página después.
     Req req{h.src_node, (h.flags & F_ACCESS_WRITE) ? ACC_WRITE : ACC_READ, h.seq, conn, nullptr};
     {
         std::lock_guard<std::mutex> lk(conns_lock_);
@@ -146,6 +148,8 @@ void Directory::on_page_request(const std::shared_ptr<Connection>& conn, const H
         node_conn_[req.requester] = conn;
     }
 
+    // Sección crítica de la página: lock_guard suelta el mutex solo al salir del bloque (RAII).
+    // Si ya hay una transición en curso, la petición espera en la cola FIFO.
     std::lock_guard<std::mutex> lk(dir_lock(page));
     if (!s->allocated) {
         send_error(conn, h, DSM_ENOTALLOC);
@@ -164,7 +168,7 @@ void Directory::on_page_request(const std::shared_ptr<Connection>& conn, const H
     begin(page, *s);
 }
 
-// A request that cannot be served: answer it with `status` and move on to the next one.
+// Petición que no se puede atender: se contesta con `status` y se pasa a la siguiente.
 void Directory::fail_current(page_id_t page, Slot& s, int status) {
     if (s.cur.on_free) {
         complete_free(page, s);
@@ -177,7 +181,9 @@ void Directory::fail_current(page_id_t page, Slot& s, int status) {
     finish(page, s);
 }
 
-// Starts the transition for s.cur. Leaves the page busy only if it must wait for replies.
+// Inicia la transición de s.cur. La página queda ocupada solo si hay que esperar respuestas.
+// Nunca se bloquea esperando: se anota la fase y el listener sigue cuando llegue el mensaje
+// (una máquina de estados).
 void Directory::begin(page_id_t page, Slot& s) {
     const Req& r = s.cur;
     s.e.busy = 1;
@@ -186,12 +192,14 @@ void Directory::begin(page_id_t page, Slot& s) {
     if (!r.on_free) {
         if (!s.allocated) return fail_current(page, s, DSM_ENOTALLOC);
         if (s.lost) return fail_current(page, s, DSM_ENODEDOWN);
-        if (is_down(r.requester)) return finish(page, s);  // nobody left to answer
+        if (is_down(r.requester)) return finish(page, s);  // ya no hay a quién contestar
     }
     LOG_DEBUG("page %u: node %u asks %s (dir state %s, copyset 0x%llx)", page, r.requester,
               r.on_free ? "free" : r.access == ACC_WRITE ? "write" : "read",
               s.e.state == D_SHARED ? "SHARED" : "MODIFIED", static_cast<unsigned long long>(s.e.copyset));
 
+    // LECTURA: si está compartida el home responde directo; si alguien la tiene en M, se le pide
+    // (FETCH) y queda en S.
     if (r.access == ACC_READ && !r.on_free) {
         if (s.e.state == D_SHARED) {
             s.e.copyset |= bit(r.requester);
@@ -210,9 +218,10 @@ void Directory::begin(page_id_t page, Slot& s) {
         return;
     }
 
-    // Write (or free, which behaves like a write by nobody: every copy goes away).
+    // Escritura (o free, que actúa como una escritura de nadie: desaparecen todas las copias).
+    // MSI exige un único escritor: antes de conceder M se invalidan las demás copias.
     if (s.e.state == D_MODIFIED) {
-        if (s.e.owner == r.requester) {  // it already owns the page; nothing to move
+        if (s.e.owner == r.requester) {  // ya es el dueño; no hay nada que mover
             send_control(r.conn, UPGRADE_ACK, page, s.e.version);
             finish(page, s);
             return;
@@ -234,7 +243,7 @@ void Directory::begin(page_id_t page, Slot& s) {
         if (!(others & bit(n))) continue;
         others &= ~bit(n);
         auto c = conn_of(n);
-        if (!c) {  // a copy we can no longer reach cannot be read either; drop it
+        if (!c) {  // copia inalcanzable: tampoco se puede leer, se descarta
             s.e.copyset &= ~bit(n);
             continue;
         }
@@ -250,38 +259,40 @@ void Directory::begin(page_id_t page, Slot& s) {
     }
 }
 
-// The previous owner/sharers are gone: hand the page to s.cur.requester in M.
+// Ya no hay dueño ni copias anteriores: se entrega la página a s.cur.requester en M.
 void Directory::grant_write(page_id_t page, Slot& s, const uint8_t* data) {
     const Req& r = s.cur;
-    if (is_down(r.requester)) {  // died while we were collecting ACKs: keep the home's bytes
+    if (is_down(r.requester)) {  // murió mientras juntábamos ACKs: se conservan los bytes del home
         s.e.state = D_SHARED;
         s.e.owner = NODE_NONE;
         s.e.copyset = 0;
         return;
     }
     bool had_copy = (s.e.copyset & bit(r.requester)) != 0 && s.e.state == D_SHARED;
-    s.e.version++;
+    s.e.version++;  // la versión permite descartar respuestas viejas
     s.e.state = D_MODIFIED;
     s.e.owner = r.requester;
     s.e.copyset = bit(r.requester);
-    if (had_copy) send_control(r.conn, UPGRADE_ACK, page, s.e.version);  // its S bytes are current
+    if (had_copy) send_control(r.conn, UPGRADE_ACK, page, s.e.version);  // sus bytes en S ya están al día
     else send_data(page, r, s.e.version, true, data);
 }
 
-// Every copy has been invalidated: zero the home's bytes so the next allocation starts clean.
+// Todas las copias se invalidaron: se ponen en cero los bytes del home para la próxima reserva.
 void Directory::complete_free(page_id_t page, Slot& s) {
     std::vector<uint8_t> zeros(mem_.page_size(), 0);
     mem_.store_page(page, zeros.data());
     s.e.state = D_SHARED;
     s.e.owner = NODE_NONE;
     s.e.copyset = 0;
-    s.e.version++;  // replies still in flight for the old contents are older than this
+    s.e.version++;  // las respuestas en vuelo del contenido viejo quedan atrasadas
     s.lost = false;
     auto done = std::move(s.cur.on_free);
     s.cur.on_free = nullptr;
     if (done) done();
 }
 
+// Libera la página (busy = 0) y atiende la cola hasta que una petición deba esperar.
+// Es un ciclo y no recursión mutua con begin para no crecer la pila.
 void Directory::finish(page_id_t page, Slot& s) {
     for (;;) {
         s.e.busy = 0;
@@ -290,7 +301,7 @@ void Directory::finish(page_id_t page, Slot& s) {
         s.cur = std::move(s.queue.front());
         s.queue.pop_front();
         begin(page, s);
-        if (s.e.busy) return;  // began a transition that waits for replies
+        if (s.e.busy) return;  // inició una transición que espera respuestas
     }
 }
 
@@ -299,7 +310,7 @@ void Directory::on_invalidate_ack(const Header& h) {
     Slot* s = slot_of(page);
     if (!s) return;
     std::lock_guard<std::mutex> lk(dir_lock(page));
-    if (!s->e.busy || s->phase != P_WAIT_INV || h.src_node >= 64) return;  // stale duplicate
+    if (!s->e.busy || s->phase != P_WAIT_INV || h.src_node >= 64) return;  // duplicado atrasado
     if (!(s->e.copyset & bit(h.src_node))) return;
     s->e.copyset &= ~bit(h.src_node);
     if (--s->acks_left == 0) {
@@ -314,10 +325,10 @@ void Directory::on_fetch_reply(const Header& h, const uint8_t* payload) {
     Slot* s = slot_of(page);
     if (!s || h.payload_len != mem_.page_size()) return;
     std::lock_guard<std::mutex> lk(dir_lock(page));
-    if (!s->e.busy || s->phase != P_WAIT_FETCH || h.src_node != s->e.owner) return;  // stale
+    if (!s->e.busy || s->phase != P_WAIT_FETCH || h.src_node != s->e.owner) return;  // atrasado
 
-    // The owner stopped writing before it answered, so these bytes are the latest. Store them
-    // in the home's copy (system view only) so later readers are served without asking again.
+    // El dueño dejó de escribir antes de contestar, así que estos bytes son los últimos. Se guardan
+    // en la copia del home (solo vista de sistema) para servir lecturas futuras sin pedirla otra vez.
     mem_.store_page(page, payload);
 
     const Req& r = s->cur;
@@ -326,20 +337,21 @@ void Directory::on_fetch_reply(const Header& h, const uint8_t* payload) {
         complete_free(page, *s);
     } else if (r.access == ACC_READ) {
         s->e.state = D_SHARED;
-        s->e.copyset = bit(old_owner);  // FETCH leaves the old owner in S
+        s->e.copyset = bit(old_owner);  // FETCH deja al dueño anterior en S
         s->e.owner = NODE_NONE;
         if (!is_down(r.requester)) {
             s->e.copyset |= bit(r.requester);
             send_data(page, r, s->e.version, false, payload);
         }
     } else {
-        s->e.state = D_SHARED;  // so grant_write sends full data, never an UPGRADE_ACK
+        s->e.state = D_SHARED;  // así grant_write envía los datos completos, nunca un UPGRADE_ACK
         s->e.copyset = 0;
         grant_write(page, *s, payload);
     }
     finish(page, *s);
 }
 
+// Recuperación ante fallos: quitar el nodo caído de todas las páginas propias.
 void Directory::on_node_down(node_id_t node) {
     {
         std::lock_guard<std::mutex> lk(conns_lock_);
@@ -359,14 +371,14 @@ void Directory::on_node_down(node_id_t node) {
 
         s.e.copyset &= ~bit(node);
         if (owned) {
-            // The only up-to-date bytes were in that node's memory.
+            // Los únicos bytes actualizados estaban en la memoria de ese nodo.
             s.lost = true;
             s.e.state = D_SHARED;
             s.e.owner = NODE_NONE;
             LOG_ERROR("page %u LOST: node %u held it in M", page, node);
             if (s.e.busy && s.phase == P_WAIT_FETCH) fail_current(page, s, DSM_ENODEDOWN);
         } else if (s.e.busy && s.phase == P_WAIT_INV && --s.acks_left == 0) {
-            // The ACK it owed will never come; its copy is gone, which is what the ACK meant.
+            // El ACK que debía nunca llegará; su copia ya no existe, que es lo que el ACK significaba.
             if (s.cur.on_free) complete_free(page, s);
             else grant_write(page, s, nullptr);
             finish(page, s);
@@ -385,8 +397,8 @@ void Directory::sweep(uint32_t timeout_ms) {
         if (!s.e.busy || s.phase == P_IDLE || now - s.started_ms < timeout_ms) continue;
         LOG_WARN("page %u: node did not answer within %u ms, request from node %u abandoned", page, timeout_ms,
                  s.cur.requester);
-        // The directory state is left as it was: copies that never acknowledged are still
-        // listed, so a later write invalidates them again.
+        // El estado del directorio se deja igual: las copias que no confirmaron siguen listadas, así
+        // una escritura posterior las vuelve a invalidar.
         fail_current(page, s, DSM_ETIMEOUT);
     }
 }

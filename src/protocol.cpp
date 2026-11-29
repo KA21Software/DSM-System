@@ -2,14 +2,15 @@
 
 #include <cstring>
 
+// Fletcher-32: checksum simple y barato para detectar datos dañados.
 uint32_t fletcher32(const void* data, size_t len) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
-    // 64-bit accumulators cannot overflow for payloads up to 64 KiB (sum2 < 2^47), so the
-    // modulo is applied once at the end and the result equals the per-step definition.
+    // Con acumuladores de 64 bits no hay desbordamiento para datos de hasta 64 KiB (sum2 < 2^47),
+    // así que el módulo se aplica una vez al final con el mismo resultado.
     uint64_t sum1 = 0, sum2 = 0;
     for (size_t i = 0; i < len; i += 2) {
         uint16_t word = p[i];
-        if (i + 1 < len) word |= static_cast<uint16_t>(p[i + 1]) << 8;  // odd tail: zero padded
+        if (i + 1 < len) word |= static_cast<uint16_t>(p[i + 1]) << 8;  // byte impar final: se rellena con cero
         sum1 += word;
         sum2 += sum1;
     }
@@ -17,10 +18,11 @@ uint32_t fletcher32(const void* data, size_t len) {
 }
 
 void header_encode(const Header& h, uint8_t out[KADP_HDR_LEN]) {
-    memset(out, 0, KADP_HDR_LEN);  // also leaves the reserved bytes at zero
+    memset(out, 0, KADP_HDR_LEN);  // también deja en cero los reservados
     std::vector<uint8_t> v;
     v.reserve(KADP_HDR_LEN);
     ByteWriter w(v);
+    // El número a la derecha es el desplazamiento en bytes dentro de la cabecera.
     w.u32(KADP_MAGIC);                         // 0
     w.u8(KADP_VERSION);                        // 4
     w.u8(h.type);                              // 5
@@ -33,7 +35,7 @@ void header_encode(const Header& h, uint8_t out[KADP_HDR_LEN]) {
     w.u32(h.payload_len);                      // 24
     w.u32(h.checksum);                         // 28
     w.u16(static_cast<uint16_t>(h.status));    // 32
-    memcpy(out, v.data(), v.size());           // bytes 34..39 stay zero (reserved)
+    memcpy(out, v.data(), v.size());  // los bytes 34..39 quedan en cero (reservados)
 }
 
 int header_decode(const uint8_t in[KADP_HDR_LEN], Header& out) {
@@ -51,7 +53,7 @@ int header_decode(const uint8_t in[KADP_HDR_LEN], Header& out) {
     h.payload_len = r.u32();
     h.checksum = r.u32();
     h.status = static_cast<int16_t>(r.u16());
-    // The reserved bytes are ignored on purpose so future extras can use them.
+    // Los bytes reservados se ignoran a propósito para que futuros extras los usen.
     if (h.payload_len > KADP_MAX_PAYLOAD) return DSM_EPROTO;
     out = h;
     return DSM_OK;

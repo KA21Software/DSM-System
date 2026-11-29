@@ -21,6 +21,7 @@ uint64_t now_ms() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+// printf con formato que devuelve std::string.
 std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
 std::string fmt(const char* f, ...) {
     char buf[512];
@@ -104,11 +105,11 @@ bool read_stats(ByteReader& r, dsm_stats_t& s) {
     return r.ok();
 }
 
-constexpr uint32_t kPagesPerRequest = 1500;  // 1500 rows * 28 B stays under KADP_MAX_PAYLOAD
+constexpr uint32_t kPagesPerRequest = 1500;  // 1500 filas * 28 B quedan por debajo de KADP_MAX_PAYLOAD
 
 }  // namespace
 
-// ------------------------------------------------------------------ statistics
+// ------------------------------------------------------------------ estadísticas
 
 void Query::local_stats(dsm_stats_t& out) {
     memset(&out, 0, sizeof out);
@@ -118,6 +119,7 @@ void Query::local_stats(dsm_stats_t& out) {
         if (n.state == ALIVE || n.state == SUSPECT) out.n_nodes_alive++;
     out.pages_home_total = mem_.pages_per_node();
     out.pages_home_used = mem_.pages_per_node() - alloc_.free_pages();
+    // Se cuentan las páginas en caché tomando el lock de cada una, de a una.
     for (page_id_t p = 0; p < mem_.total_pages(); p++) {
         std::lock_guard<std::mutex> lk(mem_.page_lock(p));
         uint8_t st = mem_.entry(p).state;
@@ -158,7 +160,7 @@ int Query::global_stats(dsm_stats_t& out) {
     for (const NodeInfo& n : ms_.snapshot()) {
         if (n.state == DEAD || n.state == LEFT) continue;
         dsm_stats_t s;
-        if (node_stats(n.node_id, s) != DSM_OK) continue;  // unreachable: not counted
+        if (node_stats(n.node_id, s) != DSM_OK) continue;  // inalcanzable: no se cuenta
         out.n_nodes_alive++;
         out.pages_home_total += s.pages_home_total;
         out.pages_home_used += s.pages_home_used;
@@ -172,6 +174,7 @@ int Query::global_stats(dsm_stats_t& out) {
         out.invalidations_received += s.invalidations_received;
         out.bytes_sent += s.bytes_sent;
         out.bytes_received += s.bytes_received;
+        // La latencia global es un promedio ponderado por la cantidad de fallos de cada nodo.
         uint64_t faults = s.faults_read + s.faults_write;
         lat_total += static_cast<uint64_t>(s.avg_fault_us) * faults;
         lat_n += faults;
@@ -181,10 +184,10 @@ int Query::global_stats(dsm_stats_t& out) {
     return DSM_OK;
 }
 
-// ----------------------------------------------------------------- page tables
+// ----------------------------------------------------------------- tablas de páginas
 
-// One row per page that is worth listing: allocated here, cached here in some state, or
-// busy in the directory. `everything` lists every page of the window (the `page` command).
+// Una fila por página que valga la pena listar: reservada aquí, en caché en algún estado u
+// ocupada en el directorio. `everything` lista todas las de la ventana (comando `page`).
 std::vector<Query::PageRow> Query::collect_pages(uint32_t first, uint32_t count, bool everything) {
     std::vector<PageRow> rows;
     const node_id_t me = ms_.my_id();
@@ -260,7 +263,7 @@ int Query::remote_pages(node_id_t node, uint32_t first, uint32_t count, bool eve
     return DSM_OK;
 }
 
-// ----------------------------------------------------- answering other nodes
+// ----------------------------------------------------- respuestas a otros nodos
 
 void Query::on_message(const std::shared_ptr<Connection>& conn, const Header& h, const uint8_t* payload) {
     switch (h.type) {
@@ -298,7 +301,7 @@ void Query::on_message(const std::shared_ptr<Connection>& conn, const Header& h,
         }
         case ALLOCS_REQUEST: {
             auto pieces = alloc_.pieces();
-            if (pieces.size() > 900) pieces.resize(900);  // stays under the payload limit
+            if (pieces.size() > 900) pieces.resize(900);  // no supera el límite de datos
             std::vector<uint8_t> out;
             ByteWriter w(out);
             w.u16(static_cast<uint16_t>(pieces.size()));
@@ -320,7 +323,7 @@ void Query::on_message(const std::shared_ptr<Connection>& conn, const Header& h,
     }
 }
 
-// --------------------------------------------------------------------- commands
+// --------------------------------------------------------------------- comandos
 
 std::string Query::cmd_nodes() {
     std::string out = " ID DIRECCION          ESTADO   APORTE     LIBRE      ULT.HB\n";
@@ -403,7 +406,7 @@ std::string Query::cmd_pages_global() {
                 break;
             }
             for (const PageRow& r : rows) {
-                if (r.dir_state == kNoDir) continue;  // cached there but not allocated: not a directory row
+                if (r.dir_state == kNoDir) continue;  // en caché pero no reservada: no es fila de directorio
                 out += fmt("%7u %4u %-10s %5s %-14s %7u 0x%08x%s\n", r.page, node.node_id,
                            r.dir_state == D_MODIFIED ? "MODIFIED" : "SHARED",
                            r.owner == NODE_NONE ? "-" : std::to_string(r.owner).c_str(), copyset_string(r.copyset).c_str(),
@@ -452,7 +455,7 @@ std::string Query::cmd_allocs() {
         int32_t pid;
         uint64_t size;
         char name[25];
-        std::vector<std::pair<uint32_t, uint32_t>> pieces;  // (first page, n pages)
+        std::vector<std::pair<uint32_t, uint32_t>> pieces;  // (primera página, cantidad)
     };
     std::map<uint32_t, Row> rows;
     auto add = [&](const Allocator::Piece& p) {
@@ -512,6 +515,7 @@ std::string Query::cmd_names() {
     return out + fmt("(%zu nombres)\n", all.size());
 }
 
+// Intérprete de la consola: la misma función sirve a la terminal y a la vista web.
 std::string Query::run_command(const std::string& line, bool& quit) {
     quit = false;
     std::istringstream in(line);
@@ -546,8 +550,9 @@ std::string Query::run_command(const std::string& line, bool& quit) {
     return "comando desconocido: " + cmd + " (escriba help)\n";
 }
 
-// ---------------------------------------------------------------------- console
+// ---------------------------------------------------------------------- consola
 
+// La consola corre en su propio hilo para no detener a la aplicación.
 void Query::start_console(std::function<void()> on_quit) {
     if (console_running_.exchange(true)) return;
     on_quit_ = std::move(on_quit);
@@ -557,7 +562,8 @@ void Query::start_console(std::function<void()> on_quit) {
 void Query::stop_console() {
     console_running_ = false;
     if (!console_.joinable()) return;
-    // `quit` runs the shutdown from the console thread itself, which cannot join itself.
+    // `quit` hace el apagado desde el propio hilo de consola, que no puede hacerse join a sí mismo
+    // (sería un interbloqueo), así que en ese caso se desprende con detach.
     if (console_.get_id() == std::this_thread::get_id()) console_.detach();
     else console_.join();
 }
@@ -569,11 +575,11 @@ void Query::console_loop() {
     if (tty) fputs(prompt.c_str(), stdout), fflush(stdout);
     while (console_running_.load()) {
         pollfd p{STDIN_FILENO, POLLIN, 0};
-        int rc = poll(&p, 1, 200);  // short, so stop_console() is noticed
+        int rc = poll(&p, 1, 200);  // corto, para notar stop_console()
         if (rc <= 0) continue;
         char chunk[256];
         ssize_t n = read(STDIN_FILENO, chunk, sizeof chunk);
-        if (n <= 0) break;  // EOF: no console (stdin is /dev/null, or the pipe closed)
+        if (n <= 0) break;  // EOF: no hay consola (stdin es /dev/null o se cerró la tubería)
         buf.append(chunk, static_cast<size_t>(n));
         size_t nl;
         while ((nl = buf.find('\n')) != std::string::npos) {
