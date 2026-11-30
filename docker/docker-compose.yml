@@ -1,13 +1,13 @@
-# Simula 3 PC del laboratorio como 3 contenedores con IP propia en la misma red.
+# Simula 4 PC del laboratorio como 4 contenedores con IP propia en la misma red.
 # Cada contenedor tiene su propio sistema de archivos (copia de la imagen), asi que compilar
-# en uno no afecta a los demas, igual que compilar en 3 PC distintas.
+# en uno no afecta a los demas, igual que compilar en 4 PC distintas.
 #
 # Uso:
 #   cd docker
 #   docker compose build          # construye la imagen una vez (usa el Dockerfile)
-#   docker compose up -d          # levanta los 3 contenedores en segundo plano
-#   docker exec -it dsm_pc1 bash  # abre una "terminal" en la PC1 (igual con dsm_pc2, dsm_pc3)
-#   docker compose down           # apaga y borra los 3 contenedores al terminar
+#   docker compose up -d          # levanta los 4 contenedores en segundo plano
+#   docker exec -it dsm_pc1 bash  # abre una "terminal" en la PC1 (igual con dsm_pc2, dsm_pc3, dsm_pc4)
+#   docker compose down           # apaga y borra los 4 contenedores al terminar
 
 services:
   pc1:
@@ -54,6 +54,21 @@ services:
         ipv4_address: 172.28.0.13
     ports:
       - "28123:28103"
+    command: ["sleep", "infinity"]
+
+  pc4:
+    image: dsm-lab:ubuntu20.04
+    container_name: dsm_pc4
+    hostname: pc4
+    tty: true
+    stdin_open: true
+    depends_on:
+      - pc1
+    networks:
+      labnet:
+        ipv4_address: 172.28.0.14
+    ports:
+      - "28133:28103"
     command: ["sleep", "infinity"]
 
 # Red virtual propia con IP fijas, como la red del laboratorio.
