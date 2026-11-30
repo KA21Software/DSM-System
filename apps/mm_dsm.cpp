@@ -28,6 +28,9 @@ namespace {
 double *A, *B, *C;
 long N, K, M, numOfNodes;
 int me;
+// Cuanto se queda vivo el cluster despues de terminar, para dar tiempo de ver nodes/stats/pages
+// en la consola o la web antes de que el proceso salga solo (igual que idle_dsm, pero fijo).
+constexpr int kPostRunWaitSec = 300;
 
 // Sustituto determinista de 3.0 * drand48(): valor en [0, 3) a partir de (matriz, fila, col).
 double element(int matrix, long i, long j) {
@@ -158,6 +161,15 @@ int main(int argc, char** argv) {
     }
     barrier(3);  // nadie sale mientras el nodo 0 aún lee páginas que viven en otros nodos
     printf("[node %d] %s\n", me, ok ? "RESULT: OK" : "RESULT: FAIL");
+    // Solo si hay una terminal de verdad detrás: en un script (stdin redirigido, como los de
+    // tests/) no tiene sentido esperar, nadie va a escribir nada.
+    if (isatty(STDIN_FILENO)) {
+        printf("[node %d] cluster sigue vivo %d s para inspeccionar (consola: nodes, stats "
+               "global, pages global, allocs...); 'quit' para salir antes\n",
+               me, kPostRunWaitSec);
+        fflush(stdout);
+        for (int t = 0; t < kPostRunWaitSec; t++) sleep(1);
+    }
     dsm_shutdown();
     return ok ? 0 : 1;
 }

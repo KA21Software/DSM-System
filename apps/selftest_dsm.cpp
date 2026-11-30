@@ -21,6 +21,9 @@ namespace {
 
 int me, N, failures = 0;
 constexpr size_t kPage = 4096;
+// Cuanto se queda vivo el cluster despues de terminar, para dar tiempo de ver nodes/stats/pages
+// en la consola o la web antes de que el proceso salga solo (igual que idle_dsm, pero fijo).
+constexpr int kPostRunWaitSec = 300;
 
 #define CHECK(cond, ...)                                      \
     do {                                                      \
@@ -252,7 +255,15 @@ int main(int argc, char** argv) {
     t_stats();
     sync(99);
     printf("[node %d] SELFTEST %s\n", me, failures ? "FAIL" : "PASS");
-    fflush(stdout);
+    // Solo si hay una terminal de verdad detrás: en un script (stdin redirigido, como los de
+    // tests/) no tiene sentido esperar, nadie va a escribir nada.
+    if (isatty(STDIN_FILENO)) {
+        printf("[node %d] cluster sigue vivo %d s para inspeccionar (consola: nodes, stats "
+               "global, pages global, allocs...); 'quit' para salir antes\n",
+               me, kPostRunWaitSec);
+        fflush(stdout);
+        for (int t = 0; t < kPostRunWaitSec; t++) sleep(1);
+    }
     dsm_shutdown();
     return failures ? 1 : 0;
 }

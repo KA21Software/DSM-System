@@ -10,7 +10,7 @@ sed "s/max_nodes = 8/max_nodes = $NODES/; s#dir = ./logs#dir = $T/logs#; s/node_
 PIDS=()
 for ((i = 0; i < NODES; i++)); do
     # "&" lanza el proceso en segundo plano y $! guarda su PID.
-    build/apps/mm_dsm "$T/dsm.conf" "$N" "$K" "$M" 0 "$NODES" > "$T/n$i.out" 2>&1 &
+    build/apps/mm_dsm "$T/dsm.conf" "$N" "$K" "$M" 0 "$NODES" > "$T/n$i.out" 2>&1 < /dev/null &
     PIDS+=($!)
     sleep 1  # el nodo 0 debe fundar el cluster antes de que lleguen los demas
 done
